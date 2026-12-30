@@ -125,6 +125,16 @@ class Jira:
     def comments(self, issue_key: str, newest: int = 100) -> list[dict]:
         return self.get(f"/rest/api/3/issue/{issue_key}/comment", orderBy="-created", maxResults=newest)["comments"]
 
+    def changelog_all(self, issue_key: str) -> list[dict]:
+        """The FULL changelog of one issue, oldest first (paged, 100 per request)."""
+        out, start = [], 0
+        while True:
+            data = self.get(f"/rest/api/3/issue/{issue_key}/changelog", startAt=start, maxResults=100)
+            out += data.get("values", [])
+            start += len(data.get("values", []))
+            if data.get("isLast", True) or not data.get("values"):
+                return out
+
     def changelog_tail(self, issue_key: str, total: int, size: int = 100) -> list[dict]:
         """The NEWEST `size` changelog entries (the changelog is sorted oldest-first)."""
         data = self.get(f"/rest/api/3/issue/{issue_key}/changelog", startAt=max(0, total - size), maxResults=size)

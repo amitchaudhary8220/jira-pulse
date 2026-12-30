@@ -3,7 +3,10 @@
 export type Person = { account_id: string; name: string; role: string }
 export type PeopleResponse = { me: string; me_name?: string; source: string; locked?: boolean; people: Person[] }
 export type ToolCall = { tool: string; args: string }
-export type ChatResponse = { session_id: string; answer: string; tools: ToolCall[]; as: string }
+export type ChatResponse = { session_id: string; answer: string; tools: ToolCall[]; as: string; demo?: DemoInfo | null }
+// The public demo (AUTH_MODE=demo): a made-up company, and a hard chat allowance per browser (all tabs share it)
+export type DemoInfo = { company: string; questions_left: number; questions_per_day: number; tokens_left: number
+  tokens_per_day: number; max_question_chars: number; sign_in_url?: string | null }
 
 export type Issue = {
   key: string; summary: string; status: string; priority: string
@@ -143,6 +146,9 @@ export const checkWorklog = (note: string) => post<CheckResult>('/api/standards/
 // ------------------------------------------------------------------ drill-down: click a chart -> its tickets
 export type DrillKind = 'bugs_week' | 'bugs_feature' | 'bugs_state' | 'sprint_status' | 'person_active' | 'sprint_outcome'
   | 'naming_rule' | 'worklog_rule' | 'person_open'
+  // "My dashboard" lists: always the signed-in person's own tickets (POST /api/me/drilldown)
+  | 'me_open' | 'me_bugs_open' | 'me_current_sprint' | 'me_finished_30d' | 'me_bugs_fixed_30d' | 'me_created_30d'
+  | 'me_feature' | 'me_project' | 'me_sprint'
 export type DrillRequest = { kind: DrillKind; params: Record<string, string | number | null> }
 /** A row in a click-through list. Naming lists add the creator + why the title fails; worklog lists add the note. */
 export type DrillRow = Issue & { creator?: string; problems?: string[]; note?: string; time?: string; started?: string }
@@ -150,7 +156,11 @@ export type DrillResult = {
   title: string; total: number; issues: DrillRow[]; truncated: boolean; jql: string; jira_link: string; note: string | null
   ask_prompt?: string | null   // what "Ask about these" sends, when the list knows a better question than the default
 }
-export const drilldown = (req: DrillRequest) => post<DrillResult>('/api/drilldown', req)
+export const drilldown = (req: DrillRequest) => {
+  if (!req.kind.startsWith('me_')) return post<DrillResult>('/api/drilldown', req)
+  const { me, ...params } = req.params                      // "me" = the "I am" person (local development only)
+  return post<DrillResult>('/api/me/drilldown', { kind: req.kind, params, me_account_id: me || null })
+}
 
 // ------------------------------------------------------------------ projects + per-project bugs
 export type Project = { key: string; name: string }
@@ -160,7 +170,7 @@ export const getBugs = (days: number, project: string) =>
 
 // ------------------------------------------------------------------ sprints
 export type SprintInfo = { name: string; state: 'active' | 'closed'; start: string | null; end: string | null; boards: number; still_open_after_end: string[] }
-export type Outcome = 'released' | 'done_after' | 'dev_complete' | 'in_progress' | 'not_started'
+export type Outcome = 'released' | 'done_after' | 'dev_complete' | 'in_progress' | 'not_started' | 'dropped'   // dropped = closed as Invalid/Declined
 export type SprintDev = {
   name: string; role: string; issues: number; delivered: number; subtasks_done: number; not_delivered: number
   reopened: number; hours: number; bugs_in_their_work: number; delivered_types: Record<string, number>
@@ -182,11 +192,46 @@ export const getSprintReport = (sprint: string) => get<SprintReport>(`/api/sprin
 
 // ------------------------------------------------------------------ sign-in
 export type Session = {
-  auth: 'none' | 'password' | 'proxy' | 'cloudflare'; env: string
+  auth: 'none' | 'password' | 'proxy' | 'cloudflare' | 'demo'; env: string
   user: { email: string; name: string | null; account_id: string | null; jira_linked: boolean } | null
   can_pick_person: boolean
   logout_url?: string | null      // the login gateway's sign-out page (proxy / cloudflare)
+  is_admin?: boolean              // sees the team (admin) dashboard; everyone has "My dashboard"
+  demo?: DemoInfo | null          // only in the public demo
 }
+
+// ------------------------------------------------------------------ the personal dashboard ("My dashboard")
+export type MyDashboard = {
+  linked: boolean; email: string | null; note?: string
+  name?: string | null; avatar?: string | null; today?: string; today_row?: TimeRow | null
+  as_of?: string | null   // when this was read from Jira (ISO time)
+  week?: { from: string; to: string; rows: TimeRow[]; required_hours_per_day: number; summary: NonNullable<TimeLog['summary']> }
+  right_now?: { total: number; by_stage: Record<string, number>; issues: Issue[] }
+  sprint?: { assigned: number; done: number; not_done: number }
+  last_30_days?: NonNullable<Profile['last_30_days']>
+  top_features?: { name: string; issues: number }[]
+  recent?: Issue[]
+  bugs?: { total: number; by_stage: Record<string, number>; issues: Issue[] }
+  projects?: { key: string; name: string; tickets: number; assigned_open: number }[]   // tickets I'm associated with
+  sprints?: MySprint[]
+  sprints_more?: boolean   // older sprints exist (GET /api/me/sprints?offset=N)
+  time_30?: NonNullable<TimeLog['summary']> & { from: string; to: string; required_hours_per_day: number }
+}
+export type MySprint = {
+  sprint: string; state: string; start: string | null; end: string | null; ended: boolean
+  assigned: number; handed_over?: number; released: number; done_after: number; dev_complete: number; in_progress: number; not_started: number
+  not_delivered: number; delivered_pct: number | null; subtasks_done: number; dropped?: number
+}
+// refresh = the Refresh button: the server re-reads Jira instead of its 1-minute cache
+export const getMyDashboard = (me: string, refresh = false) => {
+  const q = new URLSearchParams()
+  if (me) q.set('me_account_id', me)
+  if (refresh) q.set('refresh', 'true')
+  const qs = q.toString()
+  return get<MyDashboard>(`/api/me/dashboard${qs ? `?${qs}` : ''}`)
+}
+export const getMyOlderSprints = (me: string, offset: number) =>
+  get<{ sprints: MySprint[]; more: boolean }>(`/api/me/sprints?offset=${offset}${me ? `&me_account_id=${encodeURIComponent(me)}` : ''}`)
 export const getSession = () => get<Session>('/api/session')
 
 // ------------------------------------------------------------------ your time log (5 h per working day)
@@ -237,7 +282,7 @@ export type StreamEvent =
   | { type: 'status'; text: string }
   | { type: 'delta'; text: string }
   | { type: 'retry'; text: string }
-  | { type: 'done'; answer: string; tools: ToolCall[]; session_id: string; as: string }
+  | { type: 'done'; answer: string; tools: ToolCall[]; session_id: string; as: string; demo?: DemoInfo | null }
   | { type: 'error'; detail: string }
 
 /** POST /api/chat/stream and call onEvent for each event. Resolves with the final answer. */
@@ -271,7 +316,7 @@ export async function streamChat(message: string, sessionId: string | null, meAc
       if (!line) continue
       const ev = JSON.parse(line.slice(6)) as StreamEvent
       if (ev.type === 'error') throw new Error(ev.detail)
-      if (ev.type === 'done') final = { session_id: ev.session_id, answer: ev.answer, tools: ev.tools, as: ev.as }
+      if (ev.type === 'done') final = { session_id: ev.session_id, answer: ev.answer, tools: ev.tools, as: ev.as, demo: ev.demo }
       onEvent(ev)
     }
   }

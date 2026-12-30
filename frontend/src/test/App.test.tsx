@@ -3,8 +3,9 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { nav } from '../components/Login'
 import { SortTable } from '../components/ui'
 import type { Dashboard } from '../api'
 
@@ -51,8 +52,9 @@ function makeDash(days: number): Dashboard {
 type Call = { url: string; body?: Record<string, unknown> }
 let calls: Call[] = []
 type FakeUser = { email: string; name: string | null; account_id: string | null; jira_linked: boolean }
-const fake = { session: { auth: 'none' as 'none' | 'password' | 'proxy', signedIn: false, user: undefined as FakeUser | undefined },
-  noStream: false, streamEvents: null as unknown[] | null, hold: null as Promise<void> | null }
+const fake = { session: { auth: 'none' as 'none' | 'password' | 'proxy', signedIn: false, user: undefined as FakeUser | undefined, admin: true },
+  noStream: false, streamEvents: null as unknown[] | null, hold: null as Promise<void> | null,
+  demo: null as null | { company: string; questions_left: number; questions_per_day: number; tokens_left: number; tokens_per_day: number; max_question_chars: number; sign_in_url?: string | null } }
 
 // fake server-side chat history (SQLite on the real server): 5 per person, least-recently-used goes
 type FakeChat = { id: string; owner: string; title: string; used: number; messages: { role: 'user' | 'bot'; text: string; tools: unknown[]; seconds: number }[] }
@@ -89,8 +91,9 @@ function sse(events: unknown[], { hold }: { hold?: Promise<void> } = {}) {
 
 beforeEach(() => {
   calls = []
-  fake.session = { auth: 'none', signedIn: false, user: undefined }
+  fake.session = { auth: 'none', signedIn: false, user: undefined, admin: true }
   fake.noStream = false
+  fake.demo = null
   fake.streamEvents = null
   fake.hold = null
   window.history.replaceState(null, '', '/')        // tabs write #bugs etc. into the URL; start every test clean
@@ -102,7 +105,7 @@ beforeEach(() => {
     if (url === '/api/session') {
       const s = fake.session
       return json({ auth: s.auth, env: 'development', user: s.signedIn ? (s.user ?? { email: 'amit@example.com', name: 'Amit Chaudhary', account_id: ME, jira_linked: true }) : null,
-        can_pick_person: s.auth === 'none' })
+        can_pick_person: s.auth === 'none', is_admin: s.admin !== false, demo: fake.demo })
     }
     if (url === '/api/login') {
       if (body?.password !== 'correct horse battery') return json({ detail: 'Wrong password' }, false)
@@ -165,6 +168,33 @@ beforeEach(() => {
         key: `VO-${100 + i}`, summary: i === 0 ? 'Slip printing broken' : `Issue ${i}`, status: i % 2 ? 'To Do' : 'Ready to deploy',
         priority: i === 0 ? 'Highest' : 'Medium', assignee: i === 0 ? 'Deepak' : 'Ravi', components: [], url: `https://x/VO-${100 + i}` }))
       return json({ title: `drill ${body?.kind}`, total: issues.length, issues, truncated: false, jql: 'x', jira_link: 'https://x/issues?jql=x', note: null })
+    }
+    if (url.startsWith('/api/me/dashboard')) {
+      return json({ linked: true, name: 'Amit Chaudhary', email: 'amit@jarvis.consulting', avatar: null, today: '2026-11-16',
+        today_row: { date: '2026-11-16', weekday: 'Mon', weekend: false, required_hours: 5, logged_hours: 2, short_by: 3, extra: 0, status: 'in_progress', tickets: [], reason: null },
+        week: { from: '2026-11-16', to: '2026-11-16', required_hours_per_day: 5,
+          rows: [{ date: '2026-11-16', weekday: 'Mon', weekend: false, required_hours: 5, logged_hours: 2, short_by: 3, extra: 0, status: 'in_progress', tickets: [], reason: null }],
+          summary: { working_days: 0, today_in_progress: true, days_met: 0, days_short: 0, logged_hours: 2, required_hours: 0, short_hours: 0 } },
+        right_now: { total: 2, by_stage: { being_worked_on: 1, not_started: 1 },
+          issues: [{ key: 'FB-658', summary: 'Form | Add autosave', status: 'In Progress', priority: 'Medium', assignee: 'Amit', components: [], url: 'https://x/FB-658' }] },
+        sprint: { assigned: 3, done: 1, not_done: 2 },
+        last_30_days: { finished: 4, bugs_fixed: 1, bugs_reported: 0, tickets_created: 5, hours_logged: 37.75, worklogs: 18, worklog_quality_pct: 100, titles_checked: 5, title_standard_pct: 80 },
+        top_features: [{ name: 'Form Builder', issues: 6 }], recent: [],
+        bugs: { total: 1, by_stage: { not_started: 1 }, issues: [{ key: 'FB-700', summary: 'Form | Save fails', status: 'To Do', priority: 'High', assignee: 'Amit', components: [], url: 'https://x/FB-700' }] },
+        projects: [{ key: 'FB', name: 'Form Builder', tickets: 6, assigned_open: 2 }],
+        time_30: { working_days: 21, days_met: 8, days_short: 13, logged_hours: 46, required_hours: 105, short_hours: 59, from: '2026-10-18', to: '2026-11-16', required_hours_per_day: 5 },
+        sprints: [{ sprint: 'Q4 FY26 - Sprint 4', state: 'active', start: '2026-11-12', end: '2026-11-24', ended: false, assigned: 3, handed_over: 1, released: 1,
+                    done_after: 0, dev_complete: 1, in_progress: 1, not_started: 0, dropped: 1, not_delivered: 2, delivered_pct: 33, subtasks_done: 2 }],
+        sprints_more: true })
+    }
+    if (url.startsWith('/api/me/sprints')) {
+      const offset = Number(new URL(url, 'http://x').searchParams.get('offset'))
+      return json({ more: offset < 7, sprints: [{ sprint: `Q2 FY26 - Sprint ${offset}`, state: 'closed', start: '2026-06-01', end: '2026-06-14', ended: true,
+        assigned: 2, handed_over: 2, released: 0, done_after: 1, dev_complete: 1, in_progress: 0, not_started: 0, not_delivered: 2, delivered_pct: 0, subtasks_done: 0 }] })
+    }
+    if (url === '/api/me/drilldown') {
+      return json({ title: `mine ${body?.kind}`, total: 1, truncated: false, jql: 'x', jira_link: 'https://x/issues?jql=x', note: null,
+        issues: [{ key: 'FB-658', summary: 'Form | Add autosave', status: 'In Progress', priority: 'Medium', assignee: 'Amit', components: [], url: 'https://x/FB-658' }] })
     }
     if (url.startsWith('/api/timelog/reason')) {
       return json({ day: body?.day, reason: body?.reason, note: body?.note ?? '', other_day: body?.other_day ?? null })
@@ -233,7 +263,8 @@ beforeEach(() => {
         { type: 'start', session_id: String(body?.session_id ?? 's1'), as: 'x' },
         { type: 'status', text: 'Counting bugs in Form Builder (30 days)…' },
         { type: 'delta', text: answer },
-        { type: 'done', answer, tools: [{ tool: 'person_issues', args: '{}' }], session_id: String(body?.session_id ?? 's1'), as: 'x' },
+        { type: 'done', answer, tools: [{ tool: 'person_issues', args: '{}' }], session_id: String(body?.session_id ?? 's1'), as: 'x',
+          demo: fake.demo ? (fake.demo = { ...fake.demo, questions_left: fake.demo.questions_left - 1 }) : undefined },
       ]
       if (!fake.streamEvents) saveExchange(String(body?.me_account_id ?? ME), String(body?.session_id), String(body?.message), answer)
       return Promise.resolve(sse(events, { hold: fake.hold ?? undefined }))
@@ -338,7 +369,7 @@ describe('tabs, cards and shortcuts', () => {
   it('briefing chips jump to the right tab', async () => {
     const user = await renderApp()
     // the same alert also appears in the Attention list; the first one is the briefing chip in the header
-    await user.click(screen.getAllByRole('button', { name: /high-priority bugs still open/ })[0])
+    await user.click(screen.getAllByRole('button', { name: /high-priority bugs? still open/ })[0])
     expect(screen.getByText(/Bugs by feature/)).toBeInTheDocument()
   })
 
@@ -613,6 +644,9 @@ describe('naming guide: click a tag to fill the checker, then copy', () => {
 
 
 describe('time log calendar: 5 h per working day, weekends off, reasons for short days', () => {
+  // the fake time log is November 2026; pin the clock so the calendar opens on that month whatever today is
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-16T10:00:00')) })
+  afterEach(() => { vi.useRealTimers() })
   it('shows the month as day squares; clicking a short day shows its tickets and saves a reason', async () => {
     const user = await renderApp()
     await user.click(within(screen.getByRole('navigation', { name: 'Sections' })).getByRole('button', { name: 'Time log' }))
@@ -659,6 +693,79 @@ describe('time log calendar: 5 h per working day, weekends off, reasons for shor
     await waitFor(() => expect(calls.some((c) => c.url === '/api/timelog/reason' && c.body?.reason === 'made_up' && c.body?.other_day === '2026-11-12')).toBe(true))
     expect(await within(detail).findByText(/Made up on another day \(.*12 Nov\)/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /13 November: .*Reason: Made up on another day/ })).toBeInTheDocument()
+  })
+})
+
+
+describe('two dashboards: Team (admin) and My dashboard', () => {
+  it('a regular user only gets their own dashboard; team data is never requested', async () => {
+    fake.session = { auth: 'proxy', signedIn: true, user: undefined, admin: false }
+    render(<App />)
+    expect(await screen.findByText("What I'm working on")).toBeInTheDocument()
+    const nav = screen.getByRole('navigation', { name: 'Sections' })
+    expect(within(nav).getAllByRole('button').map((b) => b.textContent)).toEqual(['My dashboard', 'Time log', 'Naming guide'])
+    expect(screen.queryByRole('group', { name: 'Dashboard' })).not.toBeInTheDocument()          // no Team switch
+    expect(calls.some((c) => c.url.startsWith('/api/dashboard'))).toBe(false)                    // never asks for team data
+    expect(screen.getByRole('link', { name: 'FB-658' })).toHaveAttribute('href', 'https://x/FB-658')
+    expect(screen.getByRole('link', { name: 'FB-700' })).toBeInTheDocument()                     // my open bugs
+    expect(screen.getByRole('button', { name: /Today's logged time/ })).toHaveTextContent(/2h\s*\/\s*5h/)        // logged today
+  })
+
+  it('every number, feature, project and sprint cell on My dashboard opens my own ticket list', async () => {
+    fake.session = { auth: 'proxy', signedIn: true, user: undefined, admin: false }
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByText("What I'm working on")
+    const lastDrill = () => calls.filter((c) => c.url === '/api/me/drilldown').at(-1)!.body!
+    const clicks: [RegExp, string, Record<string, unknown>][] = [
+      [/^My open work/, 'me_open', {}],
+      [/^My open bugs/, 'me_bugs_open', {}],
+      [/^assigned: 3/, 'me_current_sprint', {}],
+      [/^done: 1/, 'me_current_sprint', { state: 'done' }],
+      [/^not done yet: 2/, 'me_current_sprint', { state: 'not_done' }],
+      [/^finished: 4/, 'me_finished_30d', {}],
+      [/^Form Builder: 6 tickets/, 'me_feature', { feature: 'Form Builder' }],
+      [/^Form Builder \(FB\)/, 'me_project', { project: 'FB' }],
+      [/Sprint 4: 1 delivered/, 'me_sprint', { sprint: 'Q4 FY26 - Sprint 4', outcome: 'released' }],
+      [/Sprint 4: 2 sub-tasks released/, 'me_sprint', { sprint: 'Q4 FY26 - Sprint 4', outcome: 'subtasks' }],
+      [/Sprint 4: show all my tickets in this sprint/, 'me_sprint', { sprint: 'Q4 FY26 - Sprint 4' }],
+      [/Sprint 4: 1 handed over/, 'me_sprint', { sprint: 'Q4 FY26 - Sprint 4', outcome: 'handed_over' }],
+      [/Sprint 4: 1 dropped/, 'me_sprint', { sprint: 'Q4 FY26 - Sprint 4', outcome: 'dropped' }],
+    ]
+    for (const [name, kind, params] of clicks) {
+      await user.click(screen.getByRole('button', { name }))
+      expect(lastDrill()).toMatchObject({ kind, params })
+      expect(await screen.findByRole('dialog', { name: `mine ${kind}` })).toBeInTheDocument()
+      await user.keyboard('{Escape}')
+    }
+    expect(screen.getByText('33%')).toBeInTheDocument()                                         // delivered % per sprint
+    expect(screen.getByRole('button', { name: /^logged of 105h required: 46h/ })).toBeInTheDocument()   // required hours shown
+    expect(screen.getByText(/Required 5h per working day · 8 of 21 days met · 59h short/)).toBeInTheDocument()
+  })
+
+  it('"Show older sprints" adds older sprints under the newest ones until there are no more', async () => {
+    fake.session = { auth: 'proxy', signedIn: true, user: undefined, admin: false }
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByText('My sprint deliveries')
+    await user.click(screen.getByRole('button', { name: 'Show older sprints' }))
+    expect(await screen.findByRole('button', { name: /Q2 FY26 - Sprint 1: show all my tickets/ })).toBeInTheDocument()
+    expect(calls.filter((c) => c.url.startsWith('/api/me/sprints')).at(-1)!.url).toMatch(/offset=1\b/)   // after the 1 already shown
+    expect(screen.getByRole('button', { name: /Q4 FY26 - Sprint 4: show all/ })).toBeInTheDocument()   // newest still there
+    await user.click(screen.getByRole('button', { name: 'Show older sprints' }))
+    expect(await screen.findByRole('button', { name: /Q2 FY26 - Sprint 2: show all/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Q2 FY26 - Sprint 2: 1 done after the sprint/ })).toBeInTheDocument()
+  })
+
+  it('an admin switches between the team dashboard and their own', async () => {
+    const user = await renderApp()                                                             // admin, team view
+    const sw = screen.getByRole('group', { name: 'Dashboard' })
+    expect(within(sw).getByRole('button', { name: 'Team (admin)' })).toHaveAttribute('aria-pressed', 'true')
+    await user.click(within(sw).getByRole('button', { name: 'Me' }))
+    expect(await screen.findByText("What I'm working on")).toBeInTheDocument()
+    expect(within(screen.getByRole('navigation', { name: 'Sections' })).queryByRole('button', { name: /^Bugs/ })).not.toBeInTheDocument()
+    await user.click(within(screen.getByRole('group', { name: 'Dashboard' })).getByRole('button', { name: 'Team (admin)' }))
+    expect(await screen.findByText('Where sprint work is sitting')).toBeInTheDocument()
   })
 })
 
@@ -1063,7 +1170,7 @@ describe('the Jira Pulse logo', () => {
 
 describe('sign-in', () => {
   it('password mode: sign-in screen first, wrong password shows an error, then the dashboard', async () => {
-    fake.session = { auth: 'password', signedIn: false, user: undefined }
+    fake.session = { auth: 'password', signedIn: false, user: undefined, admin: true }
     render(<App />)
     const user = userEvent.setup()
     await user.type(await screen.findByLabelText('Work email'), 'amit@example.com')
@@ -1080,7 +1187,7 @@ describe('sign-in', () => {
   })
 
   it('proxy (company SSO) mode: no picker, shows who is signed in, no sign-out button', async () => {
-    fake.session = { auth: 'proxy', signedIn: true, user: undefined }
+    fake.session = { auth: 'proxy', signedIn: true, user: undefined, admin: true }
     render(<App />)
     await screen.findByText('Where sprint work is sitting')
     expect(screen.queryByRole('combobox', { name: 'I am' })).not.toBeInTheDocument()
@@ -1089,7 +1196,7 @@ describe('sign-in', () => {
   })
 
   it('clicking your name opens your profile; fields the token cannot read show "—" with the reason', async () => {
-    fake.session = { auth: 'proxy', signedIn: true, user: undefined }
+    fake.session = { auth: 'proxy', signedIn: true, user: undefined, admin: true }
     const user = userEvent.setup()
     render(<App />)
     await user.click(await screen.findByRole('button', { name: 'Your profile' }))
@@ -1106,14 +1213,14 @@ describe('sign-in', () => {
 
   it('greets a signed-in colleague by their Jira first name, capitalised', async () => {
     fake.session = { auth: 'proxy', signedIn: true,
-      user: { email: 'kavya.iyer@example.com', name: 'kavya iyer', account_id: RAVI, jira_linked: true } }
+      user: { email: 'kavya.iyer@example.com', name: 'kavya iyer', account_id: RAVI, jira_linked: true }, admin: true }
     render(<App />)
     expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent(/^Good (morning|afternoon|evening), Kavya$/)
   })
 
   it('no Jira account found for the email: greeting without a name, never "Me"', async () => {
     fake.session = { auth: 'proxy', signedIn: true,
-      user: { email: 'new.joiner@example.com', name: null, account_id: null, jira_linked: false } }
+      user: { email: 'new.joiner@example.com', name: null, account_id: null, jira_linked: false }, admin: true }
     render(<App />)
     const h1 = await screen.findByRole('heading', { level: 1 })
     expect(h1).toHaveTextContent(/^Good (morning|afternoon|evening)$/)
@@ -1140,7 +1247,7 @@ describe('sign-in', () => {
   })
 
   it('proxy mode without a signed-in user explains how to get in', async () => {
-    fake.session = { auth: 'proxy', signedIn: false, user: undefined }
+    fake.session = { auth: 'proxy', signedIn: false, user: undefined, admin: true }
     render(<App />)
     expect(await screen.findByText(/company sign-in link/)).toBeInTheDocument()
   })
@@ -1196,5 +1303,63 @@ describe('streamed answers', () => {
     await ask('anything')
     expect(await screen.findByText(/Something went wrong/)).toBeInTheDocument()
     expect(screen.getByText(/Jira error: timeout/)).toBeInTheDocument()
+  })
+})
+
+
+describe('public demo', () => {
+  const DEMO = { company: 'Acme Labs', questions_left: 10, questions_per_day: 10, tokens_left: 60000, tokens_per_day: 60000,
+    max_question_chars: 300, sign_in_url: 'https://team.example/' }
+  beforeEach(() => { sessionStorage.clear() })
+
+  it('coming from the sign-in page (?enter=1) opens the demo straight away; Exit demo goes back to the sign-in page', async () => {
+    fake.demo = { ...DEMO }
+    const assign = vi.spyOn(nav, 'assign').mockImplementation(() => {})
+    window.history.replaceState(null, '', '/?enter=1')
+    const user = userEvent.setup()
+    render(<App />)
+    expect(await screen.findByText('Where sprint work is sitting')).toBeInTheDocument()     // no page in between
+    expect(window.location.search).toBe('')                                                  // the address is tidied
+    expect(sessionStorage.getItem('jp_demo_entered')).toBe('1')                              // a refresh stays in
+    await user.click(screen.getAllByRole('button', { name: /Exit demo/ })[0])                // the top-bar button
+    expect(assign).toHaveBeenCalledWith('https://team.example/')
+    expect(sessionStorage.getItem('jp_demo_entered')).toBeNull()
+    assign.mockRestore()
+  })
+
+  it('opening the demo address directly goes to the sign-in page (its demo button is the way in)', async () => {
+    fake.demo = { ...DEMO }
+    const replace = vi.spyOn(nav, 'replace').mockImplementation(() => {})
+    render(<App />)
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('https://team.example/'))
+    expect(screen.queryByText('Where sprint work is sitting')).not.toBeInTheDocument()
+    replace.mockRestore()
+  })
+
+  it('shows the demo banner and counts down the questions this browser has left', async () => {
+    fake.demo = { ...DEMO }
+    sessionStorage.setItem('jp_demo_entered', '1')
+    const user = await renderApp()
+    expect(screen.getByRole('note')).toHaveTextContent(/Acme Labs is a made-up company/)
+    await user.type(screen.getByRole('textbox', { name: 'Ask Jira' }), 'what is stuck?{Enter}')
+    expect(await screen.findByText('answer to: what is stuck?')).toBeInTheDocument()
+    expect(await screen.findByRole('status')).toHaveTextContent('9 of 10 questions left today')
+    expect(screen.getByText(/Demo data \(Acme Labs, made up\)/)).toBeInTheDocument()
+  })
+
+  it('closes the chat box when the daily demo questions are used up', async () => {
+    fake.demo = { ...DEMO, questions_left: 0 }
+    sessionStorage.setItem('jp_demo_entered', '1')
+    await renderApp()
+    const box = screen.getByRole('textbox', { name: 'Ask Jira' })
+    expect(box).toBeDisabled()
+    expect(box).toHaveAttribute('placeholder', expect.stringMatching(/used today's demo questions/))
+  })
+
+  it('without a sign-in page (local demo) it opens straight in, with no Exit demo', async () => {
+    fake.demo = { ...DEMO, sign_in_url: null }
+    render(<App />)
+    expect(await screen.findByText('Where sprint work is sitting')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Exit demo/ })).not.toBeInTheDocument()
   })
 })

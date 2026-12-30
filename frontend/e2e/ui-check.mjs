@@ -88,6 +88,7 @@ const labelNumber = (label, re) => first(label.match(re)?.[1] ?? 'NaN')
 // ------------------------------------------------------------------ run
 const browser = await chromium.launch({ channel: 'chrome', headless: true })
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+await context.addInitScript(() => sessionStorage.setItem('jp_demo_entered', '1'))   // demo: skip its front page
 const page = await context.newPage()
 const consoleErrors = []
 const badResponses = []
@@ -156,7 +157,7 @@ await step('Overview', 'briefing chips switch tabs', async () => {
   check('Overview', 'briefing shows up to 3 chips', n >= 1 && n <= 3, `${n} chips`)
   for (let i = 0; i < n; i++) {
     const text = await chips.nth(i).innerText()
-    const want = /bug/i.test(text) ? 'Bugs' : /people|developers/i.test(text) ? 'People' : /naming|worklog/i.test(text) ? 'Standards' : 'Overview'
+    const want = /bug/i.test(text) ? 'Bugs' : /people|person|developer/i.test(text) ? 'People' : /naming|worklog/i.test(text) ? 'Standards' : 'Overview'
     await chips.nth(i).click()
     const active = await page.locator('nav.tabs > button[aria-pressed="true"]').innerText()
     check('Overview', `chip "${text.slice(0, 40)}" opens ${want}`, active.startsWith(want), `opened ${active}`)
@@ -578,6 +579,7 @@ await step('Overview', 'Refresh re-reads Jira', async () => {
 // ================================================================== PHONE + DARK MODE
 await step('Layout', 'phone width (390 px)', async () => {
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 })
+  await phone.addInitScript(() => sessionStorage.setItem('jp_demo_entered', '1'))   // demo: skip its front page
   const p = await phone.newPage()
   await p.goto(BASE)
   await p.getByText('Where sprint work is sitting').waitFor({ timeout: 180000 })
@@ -593,6 +595,7 @@ await step('Layout', 'phone width (390 px)', async () => {
 })
 await step('Layout', 'dark mode', async () => {
   const dark = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' })
+  await dark.addInitScript(() => sessionStorage.setItem('jp_demo_entered', '1'))   // demo: skip its front page
   const p = await dark.newPage()
   await p.goto(BASE)
   await p.getByText('Where sprint work is sitting').waitFor({ timeout: 180000 })
@@ -604,6 +607,7 @@ await step('Layout', 'dark mode', async () => {
 
 await step('Layout', 'theme switch (system default, light, dark)', async () => {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' })   // system says dark
+  await ctx.addInitScript(() => sessionStorage.setItem('jp_demo_entered', '1'))   // demo: skip its front page
   const p = await ctx.newPage()
   await p.goto(BASE)
   await p.getByText('Where sprint work is sitting').waitFor({ timeout: 180000 })

@@ -17,6 +17,7 @@ import difflib
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 import re
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -25,13 +26,17 @@ from zoneinfo import ZoneInfo
 from .config import Settings
 from .jira_client import Jira, JiraError, is_human, jql_quote, parse_time
 from .naming import RULE_LABELS, WORKLOG_LABELS, check_title, check_worklog, is_compliant
-from .sprints import SprintMixin
+from .sprints import SprintMixin, classify, closed_before, delivered_pct, sprint_window
 from .roster import CLEAR_WINNER_GAP, DEV_ROLES, MATCH_THRESHOLD, Person, Roster, load_roster, name_score
 
 MAX_LIST = 25          # never hand the LLM more than this many issues in one list
 DASHBOARD_PARTS = ("sprint_overview", "bug_overview", "naming:", "worklogs:", "naming_checked:", "worklogs_checked:",
                    "free_developers", "inactive:")
 CACHE_SECONDS = 3600
+# A person's own views ("Me", their sprints, projects, time). Short, because people expect their own status changes to
+# show up; the change watcher (server.py) also clears them as soon as Jira reports a change to one of their tickets.
+PERSONAL_CACHE_SECONDS = 60
+PERSONAL_PARTS = ("profile:", "my_sprint_issues:", "my_sprints:", "my_projects:", "timelog:", "activity:")
 # "What does X have to do?" = everything assigned that hasn't reached staging or release yet.
 ISSUE_TYPE_ALIASES = {"bug": "Bug", "bugs": "Bug", "defect": "Bug", "defects": "Bug",
                       "subtask": "Sub-task", "sub-task": "Sub-task", "subtasks": "Sub-task", "sub-tasks": "Sub-task",
@@ -55,13 +60,13 @@ STATUS_ORDER = ["In Progress", "In Review", "Ready to merge", "Deployed on Stagi
 PRIORITY_ORDER = ["Highest", "High", "Medium", "Low", "Lowest"]
 
 ISSUE_FIELDS = ["summary", "status", "issuetype", "priority", "assignee", "reporter",
-                "components", "parent", "created", "updated", "resolutiondate", "project"]
+                "components", "parent", "created", "updated", "resolutiondate", "resolution", "project"]
 
 
 WORKFLOW = ["To Do", "In Progress", "In Review", "Ready to merge", "Deployed on Staging",
             "In QA", "Ready to deploy", "On Hold"]
 FIXED_UNRELEASED = {"Ready to deploy", "Deployed on Staging"}
-NOT_A_BUG = {"invalid", "duplicate", "won't do", "won't fix", "cannot reproduce", "rejected", "cancelled", "not a bug"}
+NOT_A_BUG = {"invalid", "duplicate", "won't do", "won't fix", "cannot reproduce", "rejected", "cancelled", "not a bug", "declined"}
 
 
 def bug_state(issue: dict) -> str:
@@ -110,15 +115,51 @@ def _rank(value: str, order: list[str]) -> int:
     return order.index(value) if value in order else len(order)
 
 
+class BoundedCache(dict):
+    """The service's cache of Jira reads: {key: (stored_at, value)}. Bounded, so a server that runs for weeks can't
+    grow without limit (it once reached 800 MB on a 1 GB VM): entries older than MAX_AGE are dropped, and past
+    MAX_ENTRIES the oldest go first. Only copies of Jira data live here; nothing that isn't in Jira or the database.
+    JS comparison: like an LRU Map with a TTL (lru-cache's max + ttl)."""
+
+    MAX_ENTRIES = 300
+    MAX_AGE = 6 * 3600
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def __setitem__(self, key, item):
+        with self._lock:
+            super().__setitem__(key, item)
+            now = time.time()
+            snapshot = list(self.items())                      # one atomic copy; other threads may write meanwhile
+            for k, (stored, _) in snapshot:
+                if now - stored > self.MAX_AGE:
+                    super().pop(k, None)
+            if len(self) > self.MAX_ENTRIES:
+                for k, _ in sorted(snapshot, key=lambda kv: kv[1][0])[: len(self) - self.MAX_ENTRIES]:
+                    super().pop(k, None)
+
+
 class PMService(SprintMixin):
     def __init__(self, jira: Jira, settings: Settings):
         self.jira = jira
         self.settings = settings
-        self._cache: dict[str, tuple[float, object]] = {}
+        self._cache: BoundedCache = BoundedCache()
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> "PMService":
         s = settings or Settings.from_env()
+        if s.demo:
+            from .demo.client import DemoJira
+            from .demo.world import ROLES_FILE_NOTE
+            from .roster import Person as RosterPerson, write_roster
+            jira = DemoJira()
+            s.roster_path.parent.mkdir(parents=True, exist_ok=True)
+            write_roster([RosterPerson(u.account_id, u.name, u.role, email=u.email) for u in jira.world.users.values()],
+                         s.roster_path)
+            s.roster_path.write_text(ROLES_FILE_NOTE + s.roster_path.read_text())
+            return cls(jira, s)
         return cls(Jira(s.jira_base_url, s.jira_email, s.jira_api_token), s)
 
     # ------------------------------------------------------------------ helpers
@@ -129,6 +170,42 @@ class PMService(SprintMixin):
         value = fn()
         self._cache[key] = (time.time(), value)
         return value
+
+    def forget_people(self, account_ids) -> int:
+        """Drop the cached personal views of these people, so the next request reads Jira again. Returns how many."""
+        ids = {a for a in account_ids if a}
+        if not ids:
+            return 0
+        gone = [k for k in list(self._cache) if k.startswith(PERSONAL_PARTS) and any(a in k for a in ids)]
+        for k in gone:
+            self._cache.pop(k, None)
+        return len(gone)
+
+    def recent_changes(self, minutes: int) -> list[dict]:
+        """Tickets changed in the last `minutes` minutes, each with everyone whose view it can change:
+        assignee, reporter, creator, whoever made the change, and the previous / new assignee of a reassignment
+        (FB-658 moved to In Review AND to another person: the old assignee's "Me" must drop it too)."""
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        issues = self.jira.search(f"updated >= -{int(minutes)}m ORDER BY updated DESC",
+                                  ["assignee", "reporter", "creator", "updated"], expand="changelog", limit=200)
+        out = []
+        for i in issues:
+            f = i["fields"]
+            people = {(f.get(k) or {}).get("accountId") for k in ("assignee", "reporter", "creator")}
+            cl = i.get("changelog") or {}
+            histories = cl.get("histories", [])
+            if cl.get("total", 0) > len(histories):          # the search embeds the OLDEST entries: fetch the newest
+                histories = self.jira.changelog_tail(i["key"], cl["total"], size=20)
+            for h in histories:
+                t = parse_time(h.get("created"))
+                if not t or t < cutoff:
+                    continue
+                people.add((h.get("author") or {}).get("accountId"))
+                for it in h.get("items", []):
+                    if it.get("field") == "assignee":
+                        people.update((it.get("from"), it.get("to")))
+            out.append({"key": i["key"], "updated": f.get("updated"), "people": sorted(p for p in people if p)})
+        return out
 
     def roster(self) -> Roster:
         return self._cached("roster", lambda: load_roster(self.jira, self.settings.roster_path))
@@ -842,6 +919,551 @@ class PMService(SprintMixin):
             }
         return self._cached(f"timelog:{person.account_id}:{start}:{end}:{today}", load, 120)
 
+    # ------------------------------------------------------------------ chat: "what has X logged last week?"
+    PERIODS = ("today", "yesterday", "this_week", "last_week", "last_7_days", "this_month", "last_month", "last_30_days")
+
+    MAX_RANGE_DAYS = 92    # one quarter: longer ranges get slow (every ticket's worklogs / history is read)
+
+    def date_range(self, period: str = "", start_date: str = "", end_date: str = "", days: int = 0):
+        """(start, end) dates, both included, in the Jira timezone. Exact dates win over a named period:
+            start_date + end_date        -> that range
+            end_date + days              -> the `days` days ending on end_date ("30 days before 5 Nov": end 4 Nov)
+            start_date + days            -> `days` days from start_date
+            days only                    -> the last `days` days, ending today
+            period                       -> today | yesterday | this_week | last_week | last_7_days | ... (PERIODS)
+        Days after today are cut off."""
+        today = datetime.now(self.jira_tz()).date()
+
+        def parse(text: str, label: str):
+            """YYYY-MM-DD, or MM-DD = this year's day; last year's if it is more than a month ahead ("20 Dec" asked
+            in November = last December). The model picked the wrong YEAR live, so it sends no year unless the user
+            said one. A day a few days ahead stays this year (and is cut off at today below)."""
+            text = text.strip()
+            try:
+                if re.fullmatch(r"\d{1,2}-\d{1,2}", text):
+                    month, day = map(int, text.split("-"))
+                    d = today.replace(month=month, day=day)
+                    return d if (d - today).days <= 31 else d.replace(year=today.year - 1)
+                return datetime.strptime(text, "%Y-%m-%d").date()
+            except ValueError:
+                raise ValueError(f"{label} must be a date like 11-04 (or 2026-11-04), got '{text}'") from None
+
+        days = int(days or 0)
+        end = parse(end_date, "end_date") if (end_date or "").strip() else None
+        # "N days before X": count back ourselves and ignore any start the model sent (it got it wrong live)
+        start = parse(start_date, "start_date") if (start_date or "").strip() and not (end and days) else None
+        if start or end or days:
+            if start and not end:
+                end = start + timedelta(days=days - 1) if days else today
+            end = end or today
+            start = start or end - timedelta(days=(days or 30) - 1)
+        else:
+            if period not in self.PERIODS:
+                raise ValueError(f"period must be one of: {', '.join(self.PERIODS)} (or give start_date / end_date)")
+            monday = today - timedelta(days=today.weekday())
+            first = today.replace(day=1)
+            start, end = {
+                "today": (today, today), "yesterday": (today - timedelta(days=1),) * 2,
+                "this_week": (monday, today), "last_week": (monday - timedelta(days=7), monday - timedelta(days=1)),
+                "last_7_days": (today - timedelta(days=6), today), "this_month": (first, today),
+                "last_month": ((first - timedelta(days=1)).replace(day=1), first - timedelta(days=1)),
+                "last_30_days": (today - timedelta(days=29), today),
+            }[period]
+        end = min(end, today)
+        if start > end:
+            raise ValueError(f"The range {start} to {end} is empty (start is after the end, or in the future).")
+        if (end - start).days + 1 > self.MAX_RANGE_DAYS:
+            raise ValueError(f"Please ask for at most {self.MAX_RANGE_DAYS} days at a time "
+                             f"({start} to {end} is {(end - start).days + 1} days).")
+        return start, end
+
+    def time_logged(self, who: str | None = None, period: str = "last_week", me: Person | None = None,
+                    start_date: str = "", end_date: str = "", days: int = 0) -> dict:
+        """Hours a person logged per ticket and per day in a period or date range (Monday-first weeks, Jira timezone)."""
+        person, match_note = self.match_person(who, me)
+        start, end = self.date_range(period, start_date, end_date, days)
+        if start_date or end_date or days:
+            period = "custom"
+        log = self.time_log(person, start=start, end=end)
+        tickets: dict[str, dict] = {}
+        days = []
+        for r in sorted(log["rows"], key=lambda x: x["date"]):
+            for t in r["tickets"]:
+                row = tickets.setdefault(t["key"], {"key": t["key"], "summary": t["summary"], "status": t["status"],
+                                                    "url": t["url"], "hours": 0.0, "days": []})
+                row["hours"] = round(row["hours"] + t["hours"], 2)
+                row["days"].append(r["date"])
+            if r["logged_hours"] or not r["weekend"]:
+                days.append({"date": r["date"], "weekday": r["weekday"], "logged_hours": round(r["logged_hours"], 2),
+                             "required_hours": r["required_hours"], "status": r["status"],
+                             "tickets": [{"key": t["key"], "hours": round(t["hours"], 2)} for t in r["tickets"]]})
+        q = jql_quote(person.account_id)
+        return {
+            "person": person.name, "name_match_note": match_note, "period": period, "from": log["from"], "to": log["to"],
+            "total_hours": round(log["summary"]["logged_hours"], 2), "required_hours": log["summary"]["required_hours"],
+            "days_met": log["summary"]["days_met"], "days_short": log["summary"]["days_short"],
+            "tickets": sorted(tickets.values(), key=lambda t: -t["hours"])[:15], "days": days,
+            "tickets_count": len(tickets), "tickets_listed": min(15, len(tickets)),
+            # counted here so the model never counts days itself (it got "11 days" from a list of 9 live)
+            "days_with_time": sum(d["logged_hours"] > 0 for d in days),
+            "weekend_days_with_time": sum(d["logged_hours"] > 0 and d["required_hours"] == 0 for d in days),
+            "short_dates": [d["date"] for d in days if d["status"] == "short"],
+            "how_to_say_it": ("Lead with total_hours exactly as given, and the date range (from - to). Then the tickets "
+                              "(key, title, hours; at most 10, then 'and N more' from tickets_count). Then days_met "
+                              "and days_short as numbers (and "
+                              "days_with_time); list short_dates only if there are 7 or fewer. Required is "
+                              f"{self.settings.daily_log_hours:g} h per working day (Mon-Fri). Never round, estimate "
+                              "or count days yourself."),
+            "jql": f'worklogAuthor = {q} AND worklogDate >= "{log["from"]}" AND worklogDate <= "{log["to"]}" ORDER BY updated DESC',
+            # your own time: also point to your Time log calendar in Jira Pulse (other people's Time logs are private)
+            **({"app_link": {"label": "Open your Time log", "href": "/#timelog"}}
+               if me is not None and person.account_id == me.account_id else {}),
+        }
+
+    # ------------------------------------------------------------------ chat: "whose worklog is highest?"
+    TEAM_SCAN_LIMIT = 2000
+
+    def team_hours(self, period: str = "", start_date: str = "", end_date: str = "", days: int = 0,
+                   project: str | None = None) -> dict:
+        """Hours logged per person (everyone in Jira, not just the roster) in a range: a leaderboard with exact totals.
+        Cached 5 minutes."""
+        start, end = self.date_range(period or ("" if (start_date or end_date or days) else "last_30_days"),
+                                     start_date, end_date, days)
+        tz = self.jira_tz()
+        proj = self.resolve_project(project) if project else None
+        jql = (f'worklogDate >= "{start}" AND worklogDate <= "{end}"'
+               + (f' AND project = {jql_quote(proj["key"])}' if proj else ""))
+
+        def load():
+            cutoff = datetime.combine(start, datetime.min.time(), tz)
+            people: dict[str, dict] = {}
+            issues = self.jira.search(jql, ["worklog"], limit=self.TEAM_SCAN_LIMIT)
+            for i in issues:
+                wl = i["fields"].get("worklog") or {}
+                logs = wl.get("worklogs", [])
+                if wl.get("total", 0) > len(logs):
+                    logs = self.jira.worklogs(i["key"], cutoff)
+                for w in logs:
+                    started = parse_time(w.get("started"))
+                    if not is_human(w.get("author")) or not started or not start <= started.astimezone(tz).date() <= end:
+                        continue
+                    a = w["author"]
+                    p = people.setdefault(a["accountId"], {"name": a.get("displayName"), "seconds": 0, "tickets": set(),
+                                                           "dates": set()})
+                    p["seconds"] += w.get("timeSpentSeconds", 0)
+                    p["tickets"].add(i["key"])
+                    p["dates"].add(started.astimezone(tz).date())
+            roster = self.roster().by_id()
+            rows = sorted(({"name": (roster.get(aid).name if roster.get(aid) else p["name"]),
+                            "role": roster.get(aid).role if roster.get(aid) else None,
+                            "hours": round(p["seconds"] / 3600, 2), "seconds": p["seconds"], "tickets": len(p["tickets"]),
+                            "days_with_time": len(p["dates"])} for aid, p in people.items()),
+                          key=lambda r: -r["hours"])
+            for n, r in enumerate(rows, 1):
+                r["rank"] = n
+            return rows, len(issues)
+
+        rows, scanned = self._cached(f"team_hours:{jql}", load, 300)
+        shown = [{k: v for k, v in r.items() if k != "seconds"} for r in rows[:60]]
+        return {"from": start.isoformat(), "to": end.isoformat(), "project": proj["key"] if proj else None,
+                "people_with_time": len(rows), "total_hours": round(sum(r["seconds"] for r in rows) / 3600, 2),
+                "people": shown, "people_listed": len(shown), "jql": jql + " ORDER BY updated DESC",
+                "how_to_say_it": ("Lead with who logged the most (hours exactly as given) and the date range. Then a "
+                                  "small table: rank, name, hours, tickets. If people_listed < people_with_time, say "
+                                  "'top N shown'. For one person's per-ticket detail use time_logged."),
+                "note": ("Exact sums of Jira worklogs in this range (Jira timezone)." if scanned < self.TEAM_SCAN_LIMIT
+                         else f"Only the first {self.TEAM_SCAN_LIMIT} tickets with worklogs were read: totals may be "
+                              "low. Ask for a shorter range or one project.")}
+
+    # ------------------------------------------------------------------ chat: "what has X done in the last 30 days?"
+    def person_activity(self, who: str | None = None, days: int = 30, me: Person | None = None,
+                        start_date: str = "", end_date: str = "") -> dict:
+        """What one person DID in Jira in a date range, ticket by ticket: tickets created, status moves (from -> to),
+        other field edits, comments, hours logged. Same activity kinds as inactive_people, but for one person and
+        with the details. Cached 2 minutes."""
+        person, match_note = self.match_person(who, me)
+        start, end = self.date_range("", start_date, end_date, days or 30)
+        tz = self.jira_tz()
+        aid, q = person.account_id, jql_quote(person.account_id)
+
+        def inside(ts: str | None) -> str | None:
+            """The local date (ISO) if the timestamp falls in the range, else None."""
+            t = parse_time(ts)
+            d = t.astimezone(tz).date() if t else None
+            return d.isoformat() if d and start <= d <= end else None
+
+        def mine(u: dict | None) -> bool:
+            return (u or {}).get("accountId") == aid
+
+        def load():
+            after = end + timedelta(days=1)
+            fields = ["summary", "status", "issuetype", "creator", "created", "comment", "worklog"]
+            # updatedBy() = issues they created or changed (fields, status, comments); worklogs are added separately.
+            jql = (f'issuekey in updatedBy({q}, "{start:%Y/%m/%d}", "{after:%Y/%m/%d}") OR '
+                   f'(worklogAuthor = {q} AND worklogDate >= "{start}" AND worklogDate <= "{end}") ORDER BY updated DESC')
+            try:
+                issues = self.jira.search(jql, fields, expand="changelog", limit=300)
+            except JiraError:          # a Jira without updatedB(): the person's own tickets + status changes + worklogs
+                jql = (f'(assignee = {q} OR reporter = {q} OR worklogAuthor = {q} OR status CHANGED BY {q}) '
+                       f'AND updated >= "{start}" ORDER BY updated DESC')
+                issues = self.jira.search(jql, fields, expand="changelog", limit=300)
+            cutoff = datetime.combine(start, datetime.min.time(), tz)
+            tickets, moved_to = [], Counter()
+            for i in issues:
+                key, f = i["key"], i["fields"]
+                t = {"key": key, "summary": f.get("summary"), "status": (f.get("status") or {}).get("name"),
+                     "type": (f.get("issuetype") or {}).get("name"), "url": self.jira.browse_url(key),
+                     "created_by_them": False, "moves": [], "other_edits": 0, "comments": 0, "hours": 0.0, "dates": set()}
+                if mine(f.get("creator")) and (d := inside(f.get("created"))):
+                    t["created_by_them"] = True
+                    t["dates"].add(d)
+                cl = i.get("changelog") or {}
+                histories = cl.get("histories", [])
+                if cl.get("total", 0) > len(histories):
+                    histories = self.jira.changelog_tail(key, cl["total"])
+                for h in histories:
+                    if not mine(h.get("author")) or not (d := inside(h.get("created"))):
+                        continue
+                    t["dates"].add(d)
+                    for it in h.get("items", []):
+                        if it.get("field") == "status":
+                            t["moves"].append({"date": d, "from": it.get("fromString"), "to": it.get("toString")})
+                            moved_to[it.get("toString")] += 1
+                        else:
+                            t["other_edits"] += 1
+                cm = f.get("comment") or {}
+                comments = cm.get("comments", [])
+                if cm.get("total", 0) > len(comments):
+                    comments = self.jira.comments(key)
+                for c in comments:
+                    if mine(c.get("author")) and (d := inside(c.get("created"))):
+                        t["comments"] += 1
+                        t["dates"].add(d)
+                wl = f.get("worklog") or {}
+                logs = wl.get("worklogs", [])
+                if wl.get("total", 0) > len(logs):
+                    logs = self.jira.worklogs(key, cutoff)
+                seconds = 0
+                for w in logs:
+                    if mine(w.get("author")) and (d := inside(w.get("started"))):
+                        seconds += w.get("timeSpentSeconds", 0)
+                        t["dates"].add(d)
+                t["hours"], t["seconds"] = round(seconds / 3600, 2), seconds
+                if t["dates"]:                                 # drop issues where only someone else was active
+                    t["moves"].sort(key=lambda m: m["date"])
+                    t["last_activity"] = max(t.pop("dates"))
+                    tickets.append(t)
+            tickets.sort(key=lambda t: t["last_activity"], reverse=True)
+            total_seconds = sum(t.pop("seconds") for t in tickets)     # add exact seconds, round once
+            return {
+                "person": person.name, "from": start.isoformat(), "to": end.isoformat(),
+                "summary": {
+                    "tickets_touched": len(tickets),
+                    "created": sum(t["created_by_them"] for t in tickets),
+                    "status_changes": sum(len(t["moves"]) for t in tickets),
+                    "moved_to": dict(moved_to.most_common()),
+                    "other_edits": sum(t["other_edits"] for t in tickets),
+                    "comments": sum(t["comments"] for t in tickets),
+                    "hours_logged": round(total_seconds / 3600, 2),
+                },
+                "tickets": tickets,
+                "jql": jql,
+            }
+
+        r = dict(self._cached(f"activity:{person.account_id}:{start}:{end}", load, 120))
+        shown = r["tickets"][:MAX_LIST]
+        return {**r, "name_match_note": match_note, "tickets": shown, "tickets_listed": len(shown),
+                "how_to_say_it": ("One line with the totals (tickets touched, status changes, created, comments, "
+                                  "hours_logged) and the date range. Then the tickets (top 10): [KEY](url) - title - what "
+                                  "they did (moved A -> B, created it, N comments, X h logged) - current status. "
+                                  "If tickets_listed < tickets_touched say 'top N shown'."),
+                "note": "Only Jira activity is visible: meetings, reviews on GitHub or coding without updating tickets "
+                        "don't show up."}
+
+    # ------------------------------------------------------------------ "My dashboard": projects, sprint deliveries, lists
+    def associated_field(self) -> str | None:
+        """The id of Jira's "Associated Users" field (a multi-user picker filled with the people involved), if any."""
+        def load():
+            try:
+                return next((f["id"] for f in self.jira.get("/rest/api/3/field") if f.get("name") == "Associated Users"), None)
+            except Exception:  # noqa: BLE001 - no field list (permissions, Jira hiccup): just leave that clause out
+                return None
+        return self._cached("associated_field", load, 86400)
+
+    def involved_jql(self, person: Person) -> str:
+        """Tickets someone is associated with: assignee, reporter, logged time on it, or listed in "Associated Users"."""
+        q = jql_quote(person.account_id)
+        parts = [f"assignee = {q}", f"reporter = {q}", f"worklogAuthor = {q}"]
+        cf = self.associated_field()
+        if cf and cf.startswith("customfield_"):
+            parts.append(f"cf[{cf.removeprefix('customfield_')}] = {q}")
+        return "(" + " OR ".join(parts) + ")"
+
+    def my_projects(self, person: Person, days: int = 90) -> list[dict]:
+        """The projects someone is part of: every project with a ticket they're associated with (assignee, reporter,
+        worklog author or "Associated Users") that was updated in the last `days` days."""
+        acc = person.account_id
+
+        def load():
+            issues = self.jira.search(f"{self.involved_jql(person)} AND updated >= -{days}d AND issuetype != Epic",
+                                      ["project", "status", "assignee"], limit=3000)
+            per: dict[str, dict] = {}
+            for i in issues:
+                f = i["fields"]
+                pr = f.get("project") or {}
+                row = per.setdefault(pr.get("key", "?"), {"key": pr.get("key", "?"), "name": pr.get("name", "?"),
+                                                          "tickets": 0, "assigned_open": 0})
+                row["tickets"] += 1
+                row["assigned_open"] += ((f.get("assignee") or {}).get("accountId") == acc
+                                         and f["status"]["statusCategory"]["key"] != "done")
+            return sorted(per.values(), key=lambda r: (-r["tickets"], r["key"]))
+        return self._cached(f"my_projects:{acc}:{days}", load, PERSONAL_CACHE_SECONDS)
+
+    def my_project_bugs(self, who: str | None = None, days: int = 30, me: Person | None = None) -> dict:
+        """Bugs in the projects a person is part of (my_projects: projects where they're on a ticket), per project:
+        reported in the last `days` days (by state) and open right now (any age)."""
+        person, match_note = self.match_person(who, me)
+        projects = self.my_projects(person)
+        if not projects:
+            return {"person": person.name, "name_match_note": match_note, "days": days, "projects": [],
+                    "note": "No projects found: this person isn't on any ticket updated in the last 90 days."}
+        keys = ", ".join(jql_quote(pr["key"]) for pr in projects)
+        fields = ["project", "status", "resolution", "priority"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_new = pool.submit(self.jira.search, f"issuetype = Bug AND project in ({keys}) AND created >= -{days}d", fields,
+                                limit=self.DRILL_SCAN_LIMIT)
+            f_open = pool.submit(self.jira.search, f"issuetype = Bug AND project in ({keys}) AND statusCategory != Done", fields,
+                                 limit=self.DRILL_SCAN_LIMIT)
+            reported, open_now = f_new.result(), f_open.result()
+        rows = {pr["key"]: {"project": pr["key"], "name": pr["name"], "reported": 0, "reported_open": 0,
+                            "fixed_not_released": 0, "fixed": 0, "invalid": 0, "open_now": 0, "high_priority_open": 0}
+                for pr in projects}
+        for i in reported:
+            r = rows.get(i["fields"]["project"]["key"])
+            if r:
+                r["reported"] += 1
+                state = bug_state(i)                       # open | fixed_unreleased | fixed | invalid
+                r[{"open": "reported_open", "fixed_unreleased": "fixed_not_released"}.get(state, state)] += 1
+        for i in open_now:
+            r = rows.get(i["fields"]["project"]["key"])
+            if r:
+                r["open_now"] += 1
+                r["high_priority_open"] += (i["fields"].get("priority") or {}).get("name") in ("Highest", "High")
+        out = sorted(rows.values(), key=lambda r: (-r["open_now"], -r["reported"], r["project"]))
+        return {
+            "person": person.name, "name_match_note": match_note, "days": days,
+            "projects_counted": [r["project"] for r in out],
+            "totals": {k: sum(r[k] for r in out) for k in ("reported", "reported_open", "fixed_not_released", "fixed",
+                                                         "invalid", "open_now", "high_priority_open")},
+            "projects": out,
+            "how_to_say_it": (f"'My projects' = projects where {person.name} is associated with at least one ticket in the last "
+                              "90 days (assignee, reporter, logged time or listed in Associated Users) - say 'associated', not "
+                              "'assigned'. open_now = ALL bugs open right now, whatever their age. reported / reported_open / "
+                              f"fixed... = only bugs reported in the last {days} days. Never say the open_now bugs were reported "
+                              f"in the last {days} days. Answer the question asked (open now, or reported this month), per project."),
+            "jql": f"issuetype = Bug AND project in ({keys}) AND statusCategory != Done ORDER BY priority DESC, created DESC",
+        }
+
+    def projects_of(self, who: str | None = None, me: Person | None = None) -> dict:
+        """Chat: the projects a person is part of (same definition as My dashboard)."""
+        person, match_note = self.match_person(who, me)
+        projects = self.my_projects(person)
+        return {"person": person.name, "name_match_note": match_note, "projects": projects,
+                "how_to_say_it": ("Projects where this person is on at least one ticket updated in the last 90 days "
+                                  "(assignee, reporter, logged time or Associated Users). Say 'tickets', not 'assigned'."),
+                "jql": f"{self.involved_jql(person)} AND updated >= -90d ORDER BY updated DESC"}
+
+    MY_SPRINTS = 6
+
+    MIN_ASSIGNED = timedelta(hours=1)    # shorter stretches are triage hand-offs, not work
+
+    @staticmethod
+    def _mine_in_sprint_jql(sp: dict, q: str) -> str:
+        """Candidates: tickets in the sprint I was assignee of at some point in its dates, or logged time on then."""
+        start, _, _, cutoff = sprint_window(sp)
+        ids = ", ".join(str(x) for x in sp["ids"])
+        return (f'sprint in ({ids}) AND issuetype != Epic AND (assignee WAS {q} DURING ("{start:%Y-%m-%d}", "{cutoff:%Y-%m-%d}") '
+                f'OR (worklogAuthor = {q} AND worklogDate >= "{start:%Y-%m-%d}" AND worklogDate <= "{cutoff:%Y-%m-%d}"))')
+
+    def assigned_during(self, issue: dict, account_id: str, start, end) -> timedelta:
+        """How long `account_id` was the assignee of `issue` inside [start, end], replaying its full assignee history."""
+        cl = issue.get("changelog") or {}
+        histories = cl.get("histories", [])
+        if cl.get("total", 0) > len(histories):
+            histories = self.jira.changelog_all(issue["key"])
+        changes = sorted(((parse_time(h.get("created")), n, it) for n, h in enumerate(histories)
+                          for it in h.get("items", []) if it.get("field") == "assignee" and parse_time(h.get("created"))),
+                         key=lambda x: (x[0], x[1]))
+        now = datetime.now(timezone.utc)
+        created = parse_time(issue["fields"].get("created")) or start
+        who = changes[0][2].get("from") if changes else (issue["fields"].get("assignee") or {}).get("accountId")
+        since, total = created, timedelta(0)
+        for when, _, it in changes:
+            if who == account_id:
+                total += max(timedelta(0), min(when, end) - max(since, start))
+            who, since = it.get("to"), when
+        if who == account_id:                                  # the current stretch runs until now
+            total += max(timedelta(0), min(now, end) - max(since, start))
+        return total
+
+    def _my_sprint_issues(self, sp: dict, person: Person) -> list[dict]:
+        """The tickets that count for me in one sprint: I was assignee for at least MIN_ASSIGNED inside the sprint's
+        dates, or I logged time on it then. Each gets "_mine": {assigned_hours, logged, handed_over}. Cached 5 min."""
+        q = jql_quote(person.account_id)
+        start, _, _, cutoff = sprint_window(sp)
+
+        def logged_inside(i: dict) -> bool:
+            """Did I log time on it with a start time INSIDE the sprint (exact time, not just the same date)?"""
+            wl = i["fields"].get("worklog") or {}
+            logs = wl.get("worklogs", [])
+            if wl.get("total", 0) > len(logs):
+                logs = self.jira.worklogs(i["key"], start)
+            return any((w.get("author") or {}).get("accountId") == person.account_id
+                       and start <= (parse_time(w.get("started")) or start - timedelta(days=1)) <= cutoff for w in logs)
+
+        def load():
+            # candidates come from a date-level search; exact times are checked here
+            cands = self.jira.search(self._mine_in_sprint_jql(sp, q), ISSUE_FIELDS + ["worklog"], expand="changelog")
+            out = []
+            for i in cands:
+                if closed_before(i["fields"], start):    # finished before this sprint began (boards carry it along)
+                    continue
+                held = self.assigned_during(i, person.account_id, start, cutoff)
+                logged = logged_inside(i)
+                if held >= self.MIN_ASSIGNED or logged:
+                    i["_mine"] = {"assigned_hours": round(held.total_seconds() / 3600, 1), "logged": logged,
+                                  "handed_over": (i["fields"].get("assignee") or {}).get("accountId") != person.account_id}
+                    out.append(i)
+            return out
+        return self._cached(f"my_sprint_issues:{person.account_id}:{sp['name']}", load, PERSONAL_CACHE_SECONDS)
+
+    def my_sprints(self, person: Person, count: int | None = None, offset: int = 0) -> list[dict]:
+        """One person's delivery in the current and recent sprints. A ticket counts for the sprint if it was assigned
+        to them at ANY point during the sprint (also when it was later handed over, e.g. to QA). Outcomes are judged
+        like the team sprint report: delivered = released by the sprint's end; sub-tasks are counted separately.
+        offset skips the newest N sprints ("Show older sprints" pages through the history)."""
+        sprints = self.sprint_list()[offset: offset + (count or self.MY_SPRINTS)]
+        active = set(self.settings.active_statuses)
+
+        def load():
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [(sp, pool.submit(self._my_sprint_issues, sp, person)) for sp in sprints]
+                out = []
+                for sp, f in futs:
+                    _, _, ended, cutoff = sprint_window(sp)
+                    issues = f.result()
+                    top = [i for i in issues if not (i["fields"].get("issuetype") or {}).get("subtask")]
+                    subs = [i for i in issues if (i["fields"].get("issuetype") or {}).get("subtask")]
+                    c = Counter(classify(i["fields"], ended, cutoff, active) for i in top)
+                    released = c["released"]
+                    handed = sum(i["_mine"]["handed_over"] for i in top)
+                    out.append({
+                        "sprint": sp["name"], "state": sp["state"], "start": sp["start"], "end": sp["end"], "ended": ended,
+                        "assigned": len(top), "handed_over": handed, "released": released, "done_after": c["done_after"],
+                        "dev_complete": c["dev_complete"], "in_progress": c["in_progress"], "not_started": c["not_started"],
+                        "dropped": c["dropped"], "not_delivered": len(top) - released - c["dropped"],
+                        "delivered_pct": delivered_pct(released, len(top), c["dropped"]),
+                        "subtasks_done": sum(classify(i["fields"], ended, cutoff, active) == "released" for i in subs),
+                    })
+                return out
+        return self._cached(f"my_sprints:{person.account_id}:{offset}:{len(sprints)}", load, PERSONAL_CACHE_SECONDS)
+
+    def my_sprint_delivery(self, who: str | None = None, sprint: str | None = None, me: Person | None = None) -> dict:
+        """One person's delivery in one sprint (same rules as "My sprint deliveries"): tickets they held 1h+ during the
+        sprint or logged time on then, with each ticket's outcome and who has it now."""
+        person, match_note = self.match_person(who, me)
+        sp = self.resolve_sprint(sprint)
+        _, _, ended, cutoff = sprint_window(sp)
+        active = set(self.settings.active_statuses)
+        rows, subs_released = [], 0
+        for i in self._my_sprint_issues(sp, person):
+            o = classify(i["fields"], ended, cutoff, active)
+            if (i["fields"].get("issuetype") or {}).get("subtask"):
+                subs_released += o == "released"
+                continue
+            rows.append({**self.slim(i), "outcome": o, "handed_over": i["_mine"]["handed_over"]})
+        c = Counter(r["outcome"] for r in rows)
+        return {
+            "person": person.name, "name_match_note": match_note, "sprint": sp["name"], "state": sp["state"],
+            "dates": f"{(sp['start'] or '')[:10]} to {(sp['end'] or '')[:10]}",
+            "tickets": len(rows), "delivered": c["released"], "dev_complete": c["dev_complete"],
+            "in_progress": c["in_progress"], "not_started": c["not_started"], "done_after_sprint": c["done_after"],
+            "dropped": c["dropped"],
+            "handed_over": sum(r["handed_over"] for r in rows), "subtasks_released": subs_released,
+            "delivered_pct": delivered_pct(c["released"], len(rows), c["dropped"]),
+            "issues": sorted(rows, key=lambda r: (r["outcome"] != "released", _rank(r["status"], STATUS_ORDER)))[:MAX_LIST],
+            "how_to_say_it": ("Counts main tickets this person was assignee of for 1h+ during the sprint or logged time on "
+                              "then (also when later handed over, e.g. to QA - 'assignee' shows who has it now). "
+                              "Delivered = released by the sprint's end. Dropped = closed as Invalid/Declined/Won't do: not delivered and left out "
+                              "of delivered_pct. Lead with delivered of (tickets - dropped), then list them."),
+        }
+
+    MY_LISTS = {
+        "me_open": "My work, not finished", "me_bugs_open": "My open bugs",
+        "me_current_sprint": "My tickets in the current sprint", "me_finished_30d": "Finished in the last 30 days",
+        "me_bugs_fixed_30d": "Bugs I fixed in the last 30 days", "me_created_30d": "Tickets I created in the last 30 days",
+        "me_feature": "My tickets", "me_project": "My tickets", "me_sprint": "My tickets",
+    }
+
+    def my_tickets(self, person: Person, kind: str, **p) -> dict:
+        """The tickets behind a number on "My dashboard". Always the given person's own tickets."""
+        if kind not in self.MY_LISTS:
+            raise ValueError(f"unknown list {kind!r}")
+        q = jql_quote(person.account_id)
+        mine = f"assignee = {q} AND issuetype != Epic"
+        title = self.MY_LISTS[kind]
+        if kind == "me_sprint":                          # one sprint, optionally one outcome (same rules as my_sprints)
+            sp = self.resolve_sprint(p.get("sprint"))
+            _, _, ended, cutoff = sprint_window(sp)
+            active = set(self.settings.active_statuses)
+            sprint_jql = self._mine_in_sprint_jql(sp, q)
+            issues = self._my_sprint_issues(sp, person)
+            outcome = p.get("outcome") or ""
+            labels = {"released": "delivered", "dev_complete": "dev complete, not released", "not_delivered": "not delivered",
+                      "in_progress": "in progress", "not_started": "not started", "done_after": "done after the sprint",
+                      "subtasks": "sub-tasks released in the sprint", "handed_over": "handed over to someone else",
+                      "dropped": "dropped (closed as Invalid, Declined, Won't do...)"}
+            def keep(i):
+                sub = bool((i["fields"].get("issuetype") or {}).get("subtask"))
+                o = classify(i["fields"], ended, cutoff, active)
+                if outcome == "subtasks":
+                    return sub and o == "released"
+                if sub:
+                    return False
+                if outcome == "handed_over":
+                    return i["_mine"]["handed_over"]
+                return (not outcome or (o not in ("released", "dropped") if outcome == "not_delivered" else o == outcome))
+            rows = [self.slim(i) for i in issues if keep(i)]
+            rows.sort(key=lambda r: (_rank(r["status"], STATUS_ORDER), _rank(r["priority"], PRIORITY_ORDER)))
+            return self._drill_result(f"{sp['name']} · {labels.get(outcome, 'all my tickets')}", rows, fallback_jql=sprint_jql,
+                                      note="Counts tickets you were assignee of for at least 1 hour during the sprint, or "
+                                           "logged time on then (the Assignee column shows who has them now). "
+                                           "Delivered = released by the sprint's end; dropped = closed as Invalid, "
+                                           "Declined or Won't do (left out of Delivered %).")
+        jql = {
+            "me_open": f"{mine} AND statusCategory != Done",
+            "me_bugs_open": f"assignee = {q} AND issuetype = Bug AND statusCategory != Done",
+            "me_current_sprint": f"{mine} AND sprint in openSprints()"
+                                 + {"done": " AND statusCategory = Done", "not_done": " AND statusCategory != Done"}.get(p.get("state") or "", ""),
+            "me_finished_30d": f"{mine} AND statusCategory = Done AND resolved >= -30d",
+            "me_bugs_fixed_30d": f"assignee = {q} AND issuetype = Bug AND statusCategory = Done AND resolved >= -30d",
+            "me_created_30d": f"reporter = {q} AND created >= -30d",
+            "me_feature": f"{mine} AND component = {jql_quote(str(p.get('feature') or ''))} AND updated >= -90d",
+            "me_project": f"{self.involved_jql(person)} AND issuetype != Epic AND project = {jql_quote(str(p.get('project') or ''))} "
+                          "AND updated >= -90d",
+        }[kind] + " ORDER BY updated DESC"
+        if kind == "me_current_sprint" and p.get("state"):
+            title += {"done": " · done", "not_done": " · not done yet"}.get(p["state"], "")
+        if kind == "me_feature":
+            title = f"My tickets · {p.get('feature')} · last 90 days"
+        if kind == "me_project":
+            title = f"Tickets I'm associated with · {p.get('project')} · last 90 days"
+        issues = self.jira.search(jql, ISSUE_FIELDS, limit=self.DRILL_SCAN_LIMIT)
+        rows = [self.slim(i) for i in issues]
+        rows.sort(key=lambda r: (_rank(r["status"], STATUS_ORDER), _rank(r["priority"], PRIORITY_ORDER)))
+        return {"title": title, "total": len(rows), "issues": rows[: self.DRILL_LIMIT], "truncated": len(rows) > self.DRILL_LIMIT,
+                "jql": jql, "jira_link": f"{self.jira.base_url}/issues/?jql={quote(jql)}", "note": None, "ask_prompt": None}
+
     # ------------------------------------------------------------------ a person's profile (their own page)
     def profile(self, person: Person, email: str | None = None) -> dict:
         """Everything Jira knows about one person, plus what they do in Jira. Cached 5 minutes per person.
@@ -901,8 +1523,9 @@ class PMService(SprintMixin):
                 "top_features": [{"name": n, "issues": c} for n, c in features.most_common(5)],
                 "recent": [self.slim(i) for i in recent],
                 "note": "From live Jira. Counts for the last 30 days use Jira's own (approximate) count.",
+                "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
-        return self._cached(f"profile:{acc}", load, 300)
+        return self._cached(f"profile:{acc}", load, PERSONAL_CACHE_SECONDS)
 
     def _profile_user(self, account_id: str) -> tuple[dict, str]:
         """The person's Jira user record: the full profile if the token may read it, else the copy on their tickets."""

@@ -37,6 +37,8 @@ class AppContext:
     me: Person                                  # who is asking ("my tasks" = this person)
     trace: list[dict] = field(default_factory=list)
     question: str = ""                          # the user's words this turn (decides which list person_issues gives)
+    is_admin: bool = True                       # team-performance tools (ADMIN_TOOLS) need this
+    last_scope: dict | None = None              # person + date range of the previous answer (for "how much did HE log?")
 
 
 # Which list a question about a person's tickets wants. Decided from the user's own words, not left to the model:
@@ -60,8 +62,35 @@ def scope_for(question: str, model_scope: str) -> str:
     return "all"
 
 
+# Team-performance views: who is free / inactive, everyone's title and worklog scores, per-person sprint results,
+# tester quality. Admins only (same rule as the team dashboard); everyone can still ask about their OWN work.
+ADMIN_TOOLS = {"free_developers", "inactive_people", "naming_violations", "worklog_violations", "sprint_report",
+               "bugs_by_reporter", "time_logged", "my_sprint_delivery", "person_activity", "team_time_logged"}
+SELF_OK = {"naming_violations", "worklog_violations", "time_logged", "my_sprint_delivery",   # anyone, about themselves
+           "person_activity"}
+ME_WORDS = {"me", "my", "mine", "myself", "i"}
+
+
+def _is_self(ctx: RunContextWrapper[AppContext], who) -> bool:
+    """Is `who` the person asking? "me"/"my", or their own name (the model often passes "vikas avnish" for "I")."""
+    w = str(who or "").strip()
+    if w.lower() in ME_WORDS:
+        return True
+    me = ctx.context.me
+    if not w or me is None or ctx.context.service is None:
+        return False
+    try:
+        return ctx.context.service.match_person(w, me)[0].account_id == me.account_id
+    except Exception:  # noqa: BLE001 - unknown / ambiguous name: not provably yourself
+        return False
+
+
 async def _run(ctx: RunContextWrapper[AppContext], name: str, fn, **kwargs) -> str:
     """Run a blocking metrics function in a thread and return JSON (or a readable error)."""
+    if name in ADMIN_TOOLS and not ctx.context.is_admin and not (name in SELF_OK and _is_self(ctx, kwargs.get("who"))):
+        ctx.context.trace.append({"tool": name, "args": kwargs, "blocked": "admin only"})
+        return json.dumps({"error": "That's team-wide information, which only admins can see (the team dashboard). "
+                                    "I can help with your own work: your tickets, time log, bugs or title checks."})
     try:
         result = await asyncio.to_thread(fn, **kwargs)
     except (LookupError, ValueError) as e:      # "which Ravi?" / unknown feature -> let the LLM ask
@@ -273,9 +302,131 @@ async def bugs_by_reporter(ctx: RunContextWrapper[AppContext], days: int = 30, p
     return await _run(ctx, "bugs_by_reporter", ctx.context.service.bug_reporters, days=days, project=_clean(project))
 
 
+@function_tool
+async def time_logged(ctx: RunContextWrapper[AppContext], who: str = "me", period: str = "last_week",
+                      start_date: str = "", end_date: str = "", days: int = 0) -> str:
+    """Hours someone LOGGED in Jira: the exact TOTAL, per ticket and per day, with the daily 5 h requirement. Use for
+    "what has X logged last week", "how many hours did I log yesterday", "total hours", "how much did he log",
+    "Ravi ka worklog is hafte", "log time of the last 30 days before 5 November". The ONLY tool that knows hours.
+
+    Args:
+        who: "me" for the person asking, or a person's name.
+        period: today | yesterday | this_week | last_week | last_7_days | this_month | last_month | last_30_days.
+            Ignored when start_date / end_date / days are given.
+        start_date: first day included, as MM-DD (e.g. "10-01"). Add the year (YYYY-MM-DD) ONLY if the user said one.
+        end_date: last day included, as MM-DD. "before 5 November" -> "11-04"; "till 5 November" -> "11-05".
+        days: number of days ending on end_date (or today), e.g. 30 for "last 30 days before 5 November"
+            (then leave start_date empty).
+    """
+    c = ctx.context
+    return await _run(ctx, "time_logged", c.service.time_logged, who=_clean(who) or "me", period=period, me=c.me,
+                      **dates_for(ctx, start_date, end_date, days))
+
+
+@function_tool
+async def team_time_logged(ctx: RunContextWrapper[AppContext], period: str = "", start_date: str = "",
+                           end_date: str = "", days: int = 0, project: str = "") -> str:
+    """Hours logged by EVERYONE in Jira in a period: exact totals per person, ranked (a leaderboard). Use for "whose
+    worklog is highest", "who logged the most hours", "hours for each person", "count the total hours for each of
+    them", "sabse zyada time kisne log kiya", "across all Jira users". For ONE person's tickets use time_logged.
+
+    Args:
+        period: today | yesterday | this_week | last_week | last_7_days | this_month | last_month | last_30_days.
+            Ignored when start_date / end_date / days are given. Empty + no dates = last_30_days.
+        start_date: first day included, as MM-DD. Add the year ONLY if the user said one.
+        end_date: last day included, as MM-DD. "before 5 November" -> "11-04".
+        days: number of days ending on end_date (or today).
+        project: optional project key or name to look at one project. Empty = all projects.
+    """
+    return await _team_hours_or_person(ctx, period, start_date, end_date, days, project)
+
+
+async def _team_hours_or_person(ctx, period: str, start_date: str, end_date: str, days: int, project: str) -> str:
+    c = ctx.context
+    prev = c.last_scope or {}
+    if prev.get("person") and c.question and not _TEAM_WORDS.search(c.question):
+        # "can you tell me total hours logs" right after a question about Shubhank means HIS total (seen live:
+        # the model picked the whole team). Same person, same range.
+        d = dates_for(ctx, start_date, end_date, days)
+        if not (d["start_date"] or d["end_date"] or d["days"]) and prev.get("from"):
+            d = {"start_date": prev["from"], "end_date": prev["to"], "days": 0}
+        return await _run(ctx, "time_logged", c.service.time_logged, who=prev["person"], period="last_30_days",
+                          me=c.me, **d)
+    return await _run(ctx, "team_time_logged", c.service.team_hours, period=_clean(period) or "",
+                      project=_clean(project), **dates_for(ctx, start_date, end_date, days))
+
+
+# Words that make an hours question about EVERYONE rather than the person just discussed
+_TEAM_WORDS = re.compile(r"\b(highest|most|least|lowest|top|bottom|each|every\w*|all|team|users|people|members|"
+                         r"leaderboard|rank\w*|compare|who|whose|whos|sabse|sabhi|sab|kisne|kiska|kaun|har)\b", re.I)
+
+
+@function_tool
+async def person_activity(ctx: RunContextWrapper[AppContext], who: str = "me", days: int = 30,
+                          start_date: str = "", end_date: str = "") -> str:
+    """What ONE PERSON DID in Jira, ticket by ticket: tickets they created, status moves (e.g. In Progress -> In Review),
+    other edits, comments and hours logged. Use for "what has X done in the last 30 days", "what did Atin do this
+    week", "X ne kya kiya", "show my activity". For WHO was inactive across the team use inactive_people.
+
+    Args:
+        who: "me" for the person asking, or a person's name.
+        days: number of days ending on end_date (or today). 7 = this week, 30 = this month (default).
+        start_date: first day included, as MM-DD. Add the year ONLY if the user said one. Empty = not given.
+        end_date: last day included, as MM-DD. "before 5 November" -> "11-04". Empty = today.
+    """
+    c = ctx.context
+    d = dates_for(ctx, start_date, end_date, days)
+    return await _run(ctx, "person_activity", c.service.person_activity, who=_clean(who) or "me", me=c.me,
+                      start_date=d["start_date"], end_date=d["end_date"], days=d["days"] or 30)
+
+
+@function_tool
+async def my_project_bugs(ctx: RunContextWrapper[AppContext], who: str = "me", days: int = 30) -> str:
+    """Bugs in the PROJECTS a person is part of (projects where they're on at least one ticket), per project: open
+    bugs right now and bugs reported in the last N days. Use for "bugs in my projects", "how many bugs in the project
+    assigned to me this month", "mere projects me kitne open bugs hain", "mujhe assigned project me kitne bugs hain".
+
+    Args:
+        who: "me" for the person asking, or a person's name.
+        days: look-back window for "reported" (30 = this month / last 30 days, 7 = this week).
+    """
+    c = ctx.context
+    return await _run(ctx, "my_project_bugs", c.service.my_project_bugs, who=_clean(who) or "me", days=days, me=c.me)
+
+
+@function_tool
+async def my_sprint_delivery(ctx: RunContextWrapper[AppContext], who: str = "me", sprint: str = "") -> str:
+    """What ONE PERSON delivered in a sprint: their tickets (held 1h+ in the sprint or logged time on, also when later
+    handed over to QA) with each outcome. Use for "what did I deliver last sprint", "my sprint delivery", "Ravi ne is
+    sprint me kya deliver kiya". For the whole TEAM's sprint use sprint_report.
+
+    Args:
+        who: "me" for the person asking, or a person's name.
+        sprint: "" or "current" = the running sprint; "last" = the previous one; or a name like "Sprint 3".
+    """
+    c = ctx.context
+    return await _run(ctx, "my_sprint_delivery", c.service.my_sprint_delivery, who=_clean(who) or "me",
+                      sprint=_clean(sprint), me=c.me)
+
+
+@function_tool
+async def my_projects(ctx: RunContextWrapper[AppContext], who: str = "me") -> str:
+    """Which PROJECTS a person is part of: every project where they're on at least one ticket in the last 90 days
+    (assignee, reporter, logged time, or listed in Associated Users), with ticket counts. Use for "which projects am I
+    part of", "my projects", "Ravi kin projects pe kaam karta hai".
+
+    Args:
+        who: "me" for the person asking, or a person's name.
+    """
+    c = ctx.context
+    return await _run(ctx, "my_projects", c.service.projects_of, who=_clean(who) or "me", me=c.me)
+
+
 TOOLS = [person_issues, bugs_in_feature, bug_hotspots, sprint_summary, sprint_report, bugs_by_reporter,
          developers_on_feature, free_developers, inactive_people, naming_violations, worklog_violations,
-         list_features, team_members, search_jira]
+         list_features, team_members, search_jira, time_logged, team_time_logged, person_activity, my_project_bugs,
+         my_sprint_delivery,
+         my_projects]
 
 
 def _project_list(service: PMService) -> str:
@@ -290,7 +441,7 @@ def instructions(ctx: RunContextWrapper[AppContext], agent) -> str:
     """The system prompt. A function, so it can include today's date and who is asking."""
     s = ctx.context.service.settings
     return f"""You are a Jira assistant for product managers at this company. Today is {date.today():%A %d %B %Y}.
-The person asking is {ctx.context.me.name}. "me", "my", "I" mean them.
+The person asking is {ctx.context.me.name}. "me", "my", "I" mean them.{_follow_up_hint(ctx.context.last_scope)}
 
 How this company uses Jira:
 - Projects (key = name), use the KEY in JQL: {_project_list(ctx.context.service)}
@@ -315,6 +466,17 @@ Rules:
 - ALWAYS use a tool for any number, name or issue. Never guess or make up issues, people or counts.
 - Repeat numbers exactly as the tool returned them. Never compute totals or percentages yourself; if a list
   is shorter than its count field (e.g. people_listed < people_with_bad_titles), say "top N shown".
+- NEVER estimate or approximate ("roughly", "~", "about 100 hours"). If no tool result this turn holds the number,
+  call the tool that does. Hours come ONLY from time_logged (one person), team_time_logged (everyone, ranked) or
+  person_activity; search_jira has no hours. Never say Jira "doesn't return" hours: these tools add them up exactly.
+- Never tell the user to go to Jira to find or add up a number a tool can give, and never write Jira URLs yourself:
+  the app adds the right "Open in Jira" link under every answer.
+- Follow-up questions ("how much did he log?", "total hours?", "and last week?", "uska kya?") keep the person and
+  dates from the earlier question unless the user changes them: call the tool AGAIN with them, in every turn.
+- Dates: "last 30 days before 5 November" = end_date "11-04", days 30, no start_date. "from 1 to 15 Oct" =
+  start_date "10-01", end_date "10-15". Write MM-DD WITHOUT a year (the app picks the latest such day); add a year
+  only if the user said one. Say dates back as the tool's from / to. Use period only for the named periods.
+- Never count list items yourself: use the count fields (tickets_touched, tickets_count, days_short ...).
 - If a tool returns an "error" (e.g. several people match a name), ask the user to clarify.
 - Reply in the same language AND script as the question. Hinglish written in English letters
   ("kitne open bugs hain?") gets a Hinglish reply in English letters ("Form Builder me 3 open bugs hain"),
@@ -324,6 +486,7 @@ Rules:
   in this conversation (people get added; spellings differ).
 - In search_jira, write currentUser() for the person asking ("my tickets in VO" -> assignee = currentUser()); the app
   replaces it with their own Jira account. For anyone else use person_issues, or quote the name: assignee = "Ravi Kumar".
+- Refer to people by name (or "they"), never "he" / "she": you can't know anyone's gender from Jira.
 - The "person" field in a result says whose data it is. Only say "you"/"your" when that person IS the one
   asking ({ctx.context.me.name}); otherwise use their name ("Karan Bose has 13 active issues").
 - If a tool says several people match a name, ask "Which one do you mean?" and list them.
@@ -370,6 +533,14 @@ def seed_history(turns: list[dict], keep: int = 20) -> list[dict]:
     return out
 
 
+def _tokens(result) -> int:
+    """LLM tokens (prompt + answer, all model calls) one run used. 0 if the SDK didn't report usage."""
+    try:
+        return int(result.context_wrapper.usage.total_tokens or 0)
+    except AttributeError:
+        return 0
+
+
 def _trim(items: list, keep: int = 40) -> list:
     """Keep the prompt small, but only cut at a user message - cutting between a tool call
     and its result would make the API reject the conversation."""
@@ -392,6 +563,145 @@ def _looks_made_up(result) -> bool:
     called = any(isinstance(i, ToolCallItem) for i in result.new_items)
     out = result.final_output or ""
     return not called and bool(re.search(r"\d", out) or _NOT_FOUND.search(out))
+
+
+# Hours stated in an answer ("~100-120 hours", "5.5 h", "40 hrs"). Only tools that read worklogs know them.
+_HOURS = re.compile(r"\d\s*(h|hrs?|hours?)\b", re.I)
+HOUR_TOOLS = {"time_logged", "team_time_logged", "person_activity", "sprint_report", "my_sprint_delivery",
+              "worklog_violations"}
+
+
+def _guessed_hours(result) -> bool:
+    """True when the answer states hours (or an estimate) but no tool that reads worklogs ran this turn.
+    Seen live: after a search_jira list, the model wrote "roughly ~100-120 hours" out of thin air."""
+    called = {getattr(getattr(i, "raw_item", None), "name", None) for i in result.new_items if isinstance(i, ToolCallItem)}
+    return bool(_HOURS.search(result.final_output or "")) and not (called & HOUR_TOOLS)
+
+
+def _last_scope(items: list) -> dict | None:
+    """Date range (and person, if one) of the newest tool result that has a range (time_logged, person_activity,
+    team_time_logged)."""
+    for i in reversed(items):
+        if not isinstance(i, ToolCallOutputItem):
+            continue
+        try:
+            out = json.loads(i.output) if isinstance(i.output, str) else i.output
+        except (TypeError, ValueError):
+            continue
+        if isinstance(out, dict) and out.get("from") and out.get("to") and not out.get("error"):
+            return {"person": out.get("person"), "from": out["from"], "to": out["to"]}
+    return None
+
+
+_MONTHS = {m: n for n, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                       "dec"), 1)}
+_STANDING = re.compile(r"\b(consider|assume|for now|from now|treat|take|maan|maano|mano)\b", re.I)
+_MONTH = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+_REF_DATE = re.compile(r"\b(before|till|until|upto|up to|as of|as on|tak|se pehle)\s+(?:(\d{1,2})(?:st|nd|rd|th)?\s+"
+                       + _MONTH + r"|" + _MONTH + r"\s+(\d{1,2})(?:st|nd|rd|th)?)(?:,?\s+(\d{4}))?", re.I)
+
+
+# "5 nov se pehle 15 din" / "15 Nov tak": Hinglish puts the date first
+_REF_DATE_HI = re.compile(r"\b(?:(\d{1,2})(?:st|nd|rd|th)?\s+" + _MONTH + r"|" + _MONTH + r"\s+(\d{1,2}))(?:,?\s+(\d{4}))?"
+                          r"\s+(se pehle|se pahle|ke pehle|ke pahle|tak)\b", re.I)
+# "before 05/11" / "till 5-11-2026": day/month[/year] (Indian order)
+_REF_NUM = re.compile(r"\b(before|till|until|upto|up to|as of|as on)\s+(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?\b"
+                      r"|\b(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?\s+(se pehle|se pahle|ke pehle|ke pahle|tak)\b", re.I)
+_PEHLE_DATE = re.compile(r"\b(?:pehle|pahle)\s+(?:(\d{1,2})(?:st|nd|rd|th)?\s+" + _MONTH + r"|" + _MONTH
+                         + r"\s+(\d{1,2}))(?:,?\s+(\d{4}))?", re.I)
+_N_DAYS = re.compile(r"\b(\d{1,3})\s*(days?|din|dino|dinon)\b|\b(\d{1,2})\s*(weeks?|hafte|hafton)\b", re.I)
+
+
+def _to_date(day: str, mon: str, year: str | None, today: date) -> date | None:
+    try:
+        d = date(int(year) if year else today.year, _MONTHS[mon.lower()[:3]], int(day))
+    except (KeyError, ValueError):
+        return None
+    return d.replace(year=today.year - 1) if not year and (d - today).days > 31 else d   # same rule as date_range
+
+
+def words_range(question: str, today: date) -> dict:
+    """The date range the user's own words give, so the model can't get it wrong:
+        "last 30 days before 5 November" / "30 days before 5 nov" / "5 nov se pehle 30 din"  -> end 4 Nov, days 30
+        "15 days till 10 Nov" / "10 nov tak 15 din"                                           -> end 10 Nov, days 15
+        "2 weeks before 5 Nov"                                                                -> days 14
+    Returns {"end": ISO or None, "days": int or None}; empty when the words name no such date / count."""
+    q = question or ""
+    end = None
+    if m := _REF_DATE.search(q):
+        word, d1, mon1, mon2, d2, year = m.groups()
+        end = _to_date(d1 or d2, mon1 or mon2, year, today)
+        before = word.lower() in ("before", "se pehle")
+    elif m := _REF_DATE_HI.search(q):
+        d1, mon1, mon2, d2, year, word = m.groups()
+        end = _to_date(d1 or d2, mon1 or mon2, year, today)
+        before = word.lower() != "tak"
+    elif m := _PEHLE_DATE.search(q):                 # "15 din pehle 10 nov se" = the 15 days before 10 Nov
+        d1, mon1, mon2, d2, year = m.groups()
+        end, before = _to_date(d1 or d2, mon1 or mon2, year, today), True
+    elif m := _REF_NUM.search(q):
+        g = m.groups()
+        word, day, month, year = (g[0], g[1], g[2], g[3]) if g[0] else (g[7], g[4], g[5], g[6])
+        if year and len(year) == 2:
+            year = "20" + year
+        try:
+            end = date(int(year) if year else today.year, int(month), int(day))
+            if not year and (end - today).days > 31:
+                end = end.replace(year=today.year - 1)
+        except ValueError:
+            end = None
+        before = word.lower() not in ("till", "until", "upto", "up to", "as of", "as on", "tak")
+    if end is not None and before:
+        end = date.fromordinal(end.toordinal() - 1)
+    days = None
+    if n := _N_DAYS.search(q):
+        days = int(n.group(1)) if n.group(1) else int(n.group(3)) * 7
+    return {k: v for k, v in (("end", end.isoformat() if end else None), ("days", days)) if v}
+
+
+def anchor_date(question: str, today: date) -> str | None:
+    """A standing reference date ("for now consider time before 5 November 2026") -> the last day to count, ISO.
+    Only when the words say it should stick (consider / assume / for now / maan lo)."""
+    return words_range(question, today).get("end") if _STANDING.search(question or "") else None
+
+
+def dates_for(ctx: RunContextWrapper[AppContext], start_date: str, end_date: str, days: int) -> dict:
+    """Tool date arguments, corrected by the user's words: an explicit "N days before <date>" in the question, or a
+    standing reference date ("for now consider time before 5 Nov") for "last N days". The words win over the model."""
+    c = ctx.context
+    w = words_range(c.question, date.today()) if c.question else {}
+    anchor = (c.last_scope or {}).get("anchor")
+    start_date, end_date, days = (start_date or "").strip(), (end_date or "").strip(), int(days or 0)
+    if w.get("end"):
+        end_date = w["end"]
+    if w.get("days"):
+        days, start_date = w["days"], ""
+        if not w.get("end") and anchor:          # "last 30 days" after "consider time before 5 Nov"
+            end_date = anchor
+    if end_date and days:
+        start_date = ""
+    return {"start_date": start_date, "end_date": end_date, "days": days}
+
+
+def _follow_up_hint(scope: dict | None) -> str:
+    """Spelled out in the prompt, because the model dropped the earlier range on follow-ups ("how much did he log?",
+    "same thing about navin", "what about amit")."""
+    if not scope:
+        return ""
+    out = ""
+    if scope.get("anchor"):
+        a = scope["anchor"]
+        out += (f'\nThe user set a reference date: count every relative range ("last 30 days", "last week") back from '
+                f'{a}, not from today. "last N days" -> end_date="{a}", days=N. Keep this until they change it.')
+    if scope.get("from"):
+        who = scope.get("person") or "the whole team"
+        out += (f'\nThe previous answer was about {who}, {scope["from"]} to {scope["to"]}. Follow-ups keep these dates '
+                f'unless the user names new ones, also when they switch person or ask about everyone ("same thing about '
+                f'Navin", "what about Amit", "whose is highest", "for each of them"): pass start_date="{scope["from"]}", '
+                f'end_date="{scope["to"]}", days=0.')
+        if scope.get("person"):
+            out += f' "he", "his", "total hours", "uska" with no name = {scope["person"]}.'
+    return out
 
 
 def _assumed_names(items: list) -> list[str]:
@@ -427,6 +737,22 @@ def _jira_lists(items: list, base_url: str) -> list[str]:
     return links
 
 
+def _app_links(items: list) -> list[dict]:
+    """In-app links the tools offered this turn (e.g. "Open your Time log")."""
+    out: list[dict] = []
+    for i in items:
+        if not isinstance(i, ToolCallOutputItem):
+            continue
+        try:
+            o = json.loads(i.output) if isinstance(i.output, str) else i.output
+        except (TypeError, ValueError):
+            continue
+        link = o.get("app_link") if isinstance(o, dict) else None
+        if link and link not in out:
+            out.append(link)
+    return out
+
+
 def with_jira_links(answer: str, links: list[str]) -> str:
     """Add "Open this list in Jira" under an answer (code, not the model: always there, always the same query)."""
     if not links or "/issues/?jql=" in answer:
@@ -452,6 +778,12 @@ TOOL_LABELS = {
     "list_features": lambda a: "Listing features",
     "team_members": lambda a: "Reading the team list",
     "search_jira": lambda a: "Searching Jira",
+    "my_projects": lambda a: f"Finding {('your' if a.get('who', 'me') in ('me', '') else a.get('who') + chr(39) + 's')} projects",
+    "my_sprint_delivery": lambda a: f"Checking {('your' if a.get('who', 'me') in ('me', '') else a.get('who') + chr(39) + 's')} sprint delivery",
+    "my_project_bugs": lambda a: f"Counting bugs in {('your' if a.get('who', 'me') in ('me', '') else a.get('who') + chr(39) + 's')} projects",
+    "time_logged": lambda a: f"Adding up {('your' if a.get('who', 'me') in ('me', '') else a.get('who') + chr(39) + 's')} logged time",
+    "team_time_logged": lambda a: "Adding up everyone's logged time",
+    "person_activity": lambda a: f"Reading {('your' if a.get('who', 'me') in ('me', '') else a.get('who') + chr(39) + 's')} Jira activity",
 }
 
 
@@ -483,6 +815,8 @@ class Chat:
         self.agent, self.service, self.me = agent, service, me
         self.history: list = []
         self.owner: str | None = None        # whose chat history this conversation is saved under
+        self.is_admin = True                 # set per request by the server (ADMIN_EMAILS)
+        self.last_scope: dict | None = None  # person + dates the previous answer was about
 
     async def ask(self, question: str) -> dict:
         try:
@@ -490,26 +824,47 @@ class Chat:
         except openai.BadRequestError:
             # Inception's own safety filter rejects some prompts (e.g. "ignore your rules...") with a 400.
             return {"answer": POLITE["blocked"], "tools": [], "tool_outputs": 0}
-        except (openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError, openai.InternalServerError):
+        except (openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError, openai.InternalServerError,
+                openai.AuthenticationError, openai.PermissionDeniedError):   # also a wrong / expired LLM key
             return {"answer": POLITE["llm"], "tools": [], "tool_outputs": 0, "error": "llm_unavailable"}
         except MaxTurnsExceeded:
             return {"answer": POLITE["turns"], "tools": [], "tool_outputs": 0}
 
-    def _strict(self):
-        # tool call REQUIRED on the first step (the SDK then resets it to "auto" so the model can still answer)
-        return self.agent.clone(model_settings=replace(self.agent.model_settings, tool_choice="required"))
+    def _note_anchor(self, question: str) -> None:
+        """Remember "for now consider time before 5 November" for this and later questions."""
+        if a := anchor_date(question, date.today()):
+            self.last_scope = {**(self.last_scope or {}), "anchor": a}
+
+    def _strict(self, tool: str = "required"):
+        # a tool call REQUIRED on the first step - any tool, or one named tool (the SDK then resets it to "auto" so
+        # the model can still answer)
+        return self.agent.clone(model_settings=replace(self.agent.model_settings, tool_choice=tool))
+
+    def _retry_agent(self, result):
+        """None if the answer is fine, else the agent to re-run with (guards against invented numbers)."""
+        if _looks_made_up(result):          # figures, but Jira was never asked
+            return self._strict()
+        if _guessed_hours(result):          # hours, but no worklog tool ran: make it add them up for real
+            return self._strict("time_logged")
+        return None
 
     async def _ask(self, question: str) -> dict:
-        ctx = AppContext(service=self.service, me=self.me, question=question)
+        self._note_anchor(question)
+        ctx = AppContext(service=self.service, me=self.me, question=question, is_admin=self.is_admin,
+                         last_scope=self.last_scope)
         conversation = self.history + [{"role": "user", "content": question}]
         result = await Runner.run(self.agent, conversation, context=ctx, max_turns=8)
-        if _looks_made_up(result):
-            # Guard against invented numbers: the model answered with figures but never asked Jira.
-            result = await Runner.run(self._strict(), conversation, context=ctx, max_turns=8)
-        return self._finish(result)
+        spent = _tokens(result)
+        if retry := self._retry_agent(result):
+            result = await Runner.run(retry, conversation, context=ctx, max_turns=8)
+            spent += _tokens(result)
+        return {**self._finish(result), "tokens": spent}
 
     def _finish(self, result) -> dict:
         self.history = _trim(result.to_input_list())
+        anchor = (self.last_scope or {}).get("anchor")          # a reference date stays until the user changes it
+        scope = _last_scope(result.new_items) or self.last_scope or {}
+        self.last_scope = {**scope, "anchor": anchor} if (scope or anchor) else None
         tools = [{"tool": i.raw_item.name, "args": i.raw_item.arguments}
                  for i in result.new_items if isinstance(i, ToolCallItem)]
         answer = result.final_output or ""
@@ -518,6 +873,9 @@ class Chat:
         if assumed and not answer.lower().startswith("assuming"):
             answer = f"_Assuming you meant **{', '.join(assumed)}**._\n\n{answer}"
         answer = with_jira_links(answer, _jira_lists(result.new_items, self.service.jira.base_url))
+        for link in _app_links(result.new_items):          # e.g. your own logged time -> your Time log calendar
+            if link["href"] not in answer:
+                answer += f"\n\n[{link['label']} →]({link['href']})"
         return {"answer": answer, "tools": tools,
                 "tool_outputs": sum(isinstance(i, ToolCallOutputItem) for i in result.new_items)}
 
@@ -528,7 +886,9 @@ class Chat:
             {"type": "retry", "text"}         the streamed text is being replaced (made-up-numbers guard)
             {"type": "done", "answer", "tools"}  the final answer (always the source of truth)
         """
-        ctx = AppContext(service=self.service, me=self.me, question=question)
+        self._note_anchor(question)
+        ctx = AppContext(service=self.service, me=self.me, question=question, is_admin=self.is_admin,
+                         last_scope=self.last_scope)
         conversation = self.history + [{"role": "user", "content": question}]
         yield {"type": "status", "text": "Thinking…"}
         try:
@@ -541,14 +901,17 @@ class Chat:
                     yield {"type": "status", "text": "Writing the answer…"}
                 elif ev.type == "raw_response_event" and getattr(ev.data, "type", "") == "response.output_text.delta":
                     yield {"type": "delta", "text": ev.data.delta}
-            if _looks_made_up(result):
+            spent = _tokens(result)
+            if retry := self._retry_agent(result):
                 yield {"type": "retry", "text": "Double-checking with Jira…"}
-                result = await Runner.run(self._strict(), conversation, context=ctx, max_turns=8)
+                result = await Runner.run(retry, conversation, context=ctx, max_turns=8)
+                spent += _tokens(result)
             out = self._finish(result)
-            yield {"type": "done", "answer": out["answer"], "tools": out["tools"]}
+            yield {"type": "done", "answer": out["answer"], "tools": out["tools"], "tokens": spent}
         except openai.BadRequestError:
             yield {"type": "done", "answer": POLITE["blocked"], "tools": []}
-        except (openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError, openai.InternalServerError):
+        except (openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError, openai.InternalServerError,
+                openai.AuthenticationError, openai.PermissionDeniedError):
             yield {"type": "done", "answer": POLITE["llm"], "tools": [], "error": "llm_unavailable"}
         except MaxTurnsExceeded:
             yield {"type": "done", "answer": POLITE["turns"], "tools": []}

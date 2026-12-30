@@ -16,6 +16,8 @@ export default {
     headers.delete("host")
     headers.set("X-Forwarded-Host", url.host)         // oauth2-proxy builds its redirects from these
     headers.set("X-Forwarded-Proto", "https")
+    const visitor = request.headers.get("CF-Connecting-IP")
+    if (visitor) headers.set("X-Visitor-IP", visitor)   // the demo caps chat per network, so it needs the real address
 
     let response
     try {

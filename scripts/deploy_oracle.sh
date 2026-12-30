@@ -102,21 +102,37 @@ if [ "$BUILD_ON" = local ]; then
   done
   ssh -o ServerAliveInterval=20 "$HOST" "gunzip -c /tmp/jira-pulse.tar.gz | sg docker -c 'docker load' && rm -f /tmp/jira-pulse.tar.gz"
   ssh "$HOST" "cd ~/$DIR && sg docker -c 'docker compose --profile $PROFILE up -d --no-build --remove-orphans'"
+  # oauth2-proxy reads its page templates (deploy/oauth2-templates) only at start; signed-in sessions survive this
+  [ "$PROFILE" = google ] && ssh "$HOST" "cd ~/$DIR && sg docker -c 'docker compose --profile google restart oauth2-proxy'"
 else
   ssh "$HOST" "cd ~/$DIR && sg docker -c 'docker compose --profile $PROFILE up -d --build --remove-orphans'"
 fi
 # Nightly backup of the app's own database (reasons + chats): cron at 21:00 UTC (02:30 IST), last 14 copies kept.
 ssh "$HOST" "( crontab -l 2>/dev/null | grep -v 'deploy/backup_db.sh' ; echo '0 21 * * * bash \$HOME/$DIR/deploy/backup_db.sh >> \$HOME/jira-pulse-backup.log 2>&1' ) | crontab -"
+# Watchdog: Docker only MARKS a stuck container "unhealthy"; restart it (checked every 5 minutes, logged).
+ssh "$HOST" "( crontab -l 2>/dev/null | grep -v 'health=unhealthy' ; echo '*/5 * * * * for c in \$(docker ps --filter health=unhealthy --format {{.Names}}); do echo \"\$(date -Is) restarting \$c\"; docker restart \$c; done >> \$HOME/jira-pulse-watchdog.log 2>&1' ) | crontab -"
 for i in $(seq 1 60); do
   if ssh "$HOST" "curl -sf -m 5 http://127.0.0.1:8010/api/health >/dev/null"; then
     if [ "$PROFILE" = google ]; then
       echo "App is healthy. Checking HTTPS (the first certificate can take a minute)..."
       for j in $(seq 1 24); do
-        code=$(curl -s -o /dev/null -m 10 -w "%{http_code}" "https://$PUBLIC_HOST/" || true)
-        case "$code" in 302|303|403) echo "HTTPS works; signed-out visitors go to Google sign-in (HTTP $code)."; break ;; esac
+        page=$(curl -s -m 10 -w "\n%{http_code}" "https://$PUBLIC_HOST/" || true); code="${page##*$'\n'}"
+        # a 403 alone isn't enough: a broken sign-in template also answers with an error. The page must render.
+        if [ "$code" = 403 ] && grep -q "Sign in with Google" <<<"$page"; then
+          echo "HTTPS works; signed-out visitors see the Google sign-in page."; break
+        fi
         sleep 5
       done
+      grep -q "Sign in with Google" <<<"$page" || { echo "ERROR: the sign-in page does not render (HTTP $code). oauth2-proxy says:";
+        ssh "$HOST" "cd ~/$DIR && sg docker -c 'docker compose --profile google logs --tail 5 oauth2-proxy'"; exit 1; }
       ssh "$HOST" "cd ~/$DIR && sg docker -c 'docker compose --profile google logs --tail 5 caddy oauth2-proxy'"
+      DEMO_HOST="$(env_val DEMO_HOST || true)"; DEMO_HOST="${DEMO_HOST:-demo.$PUBLIC_HOST}"
+      for j in $(seq 1 24); do                         # the public demo: no sign-in, made-up data
+        code=$(curl -s -o /dev/null -m 10 -w "%{http_code}" "https://$DEMO_HOST/api/health" || true)
+        [ "$code" = 200 ] && { echo "Demo works without sign-in: https://$DEMO_HOST"; break; }
+        sleep 5
+      done
+      [ "$code" = 200 ] || echo "WARNING: the demo at https://$DEMO_HOST did not answer (HTTP ${code:-none})"
       echo "Done. Open https://$PUBLIC_HOST"
     else
       echo "App is healthy. Tunnel status:"

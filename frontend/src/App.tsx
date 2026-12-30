@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { getBugs, getDashboard, getPeople, getProjects, getSession, logout, type Session, type Dashboard, type DrillRequest, type Person, type Project } from './api'
+import { arrivedFromSignIn, demoEntered, nav, setDemoEntered } from './components/Login'
+import { getBugs, getDashboard, getPeople, getProjects, getSession, logout, type Session, type Dashboard, type DrillRequest, type MyDashboard as MyData, type Person, type Project } from './api'
 import { BarList, Columns, Meter, SegmentedBar, Sparkline, StackedBars } from './components/charts'
 import { AskBar, ChatPanel, useChat } from './components/ChatPanel'
 import { Guide } from './components/Guide'
@@ -10,10 +11,14 @@ import { IssueSheet } from './components/IssueSheet'
 import { PeopleSheet, type PeopleGroup } from './components/PeopleSheet'
 import { ProfileSheet } from './components/ProfileSheet'
 import { TimeLog } from './components/TimeLog'
+import { MyDashboard } from './components/MyDashboard'
+import { SprintOrbit, type OrbitStage } from './components/SprintOrbit'
 import { Card, Kpi, Skeleton, Status, type Tone } from './components/ui'
 
-type Tab = 'overview' | 'sprints' | 'bugs' | 'people' | 'standards' | 'timelog' | 'guide'
-const TABS: Tab[] = ['overview', 'sprints', 'bugs', 'people', 'standards', 'timelog', 'guide']
+type Tab = 'mine' | 'overview' | 'sprints' | 'bugs' | 'people' | 'standards' | 'timelog' | 'guide'
+type View = 'team' | 'me'          // team = admin dashboard (ADMIN_EMAILS), me = everyone's own dashboard
+const TEAM_TABS: Tab[] = ['overview', 'sprints', 'bugs', 'people', 'standards']
+const TABS: Tab[] = ['mine', 'overview', 'sprints', 'bugs', 'people', 'standards', 'timelog', 'guide']
 const BUG_WINDOWS = [7, 30, 90] as const
 
 const weekLabel = (iso: string) =>
@@ -42,6 +47,9 @@ function greeting(name: string) {
 type Alert = { tone: Tone; title: string; detail: string; tab?: Tab; ask?: string }
 
 /** The few things worth a PM's attention today, worst first. Pure rules over the dashboard data. */
+/** "1 bug" / "3 bugs" */
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
 function buildAlerts(d: Dashboard): Alert[] {
   const out: Alert[] = []
   const top = [...d.sprint.pipeline].sort((a, b) => b.count - a.count)[0]
@@ -49,19 +57,19 @@ function buildAlerts(d: Dashboard): Alert[] {
   if (d.bugs.high_priority_open.length)
     out.push({
       tone: highest ? 'critical' : 'warning',
-      title: `${d.bugs.high_priority_open.length} high-priority bugs still open`,
+      title: `${plural(d.bugs.high_priority_open.length, 'high-priority bug', 'high-priority bugs')} still open`,
       detail: highest ? `${highest} marked Highest` : 'All marked High',
       tab: 'bugs', ask: 'List the open Highest and High priority bugs and who owns them',
     })
   if (top && top.status !== 'To Do' && top.count > d.sprint.open * 0.2)
     out.push({
-      tone: 'warning', title: `${top.count} issues stuck in “${top.status}”`,
+      tone: 'warning', title: `${plural(top.count, 'issue', 'issues')} stuck in “${top.status}”`,
       detail: `${Math.round((top.count / d.sprint.open) * 100)}% of open sprint work`,
       tab: 'overview', ask: `Which issues are waiting in "${top.status}" and for how long?`,
     })
   if (d.activity.busy_but_inactive.length)
     out.push({
-      tone: 'warning', title: `${d.activity.busy_but_inactive.length} people busy on paper, quiet in Jira`,
+      tone: 'warning', title: `${d.activity.busy_but_inactive.length === 1 ? '1 person' : `${d.activity.busy_but_inactive.length} people`} busy on paper, quiet in Jira`,
       detail: `Active issues but no updates in ${d.inactive_days} days`,
       tab: 'people', ask: `Who has active issues but no Jira activity in the last ${d.inactive_days} days?`,
     })
@@ -81,7 +89,7 @@ function buildAlerts(d: Dashboard): Alert[] {
     })
   if (d.team.free_idle)
     out.push({
-      tone: 'info', title: `${d.team.free_idle} developers have nothing queued`,
+      tone: 'info', title: `${d.team.free_idle === 1 ? '1 developer has' : `${d.team.free_idle} developers have`} nothing queued`,
       detail: 'Free to pick up work', tab: 'people', ask: 'Who is free right now and what could they pick up?',
     })
   return out
@@ -90,10 +98,20 @@ function buildAlerts(d: Dashboard): Alert[] {
 export default function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [sessionError, setSessionError] = useState('')
+  // the demo's front door is the team sign-in page: its "Try the live demo" button brings people here with ?enter=1
+  const [inDemo, setInDemo] = useState(() => {
+    if (arrivedFromSignIn()) { setDemoEntered(true); return true }
+    return demoEntered()
+  })
   const loadSession = useCallback(() => {
     getSession().then(setSession).catch((e: Error) => setSessionError(e.message))
   }, [])
   useEffect(() => { loadSession() }, [loadSession])
+  useEffect(() => {                                           // the demo opened directly: send people to the sign-in page
+    if (!session?.demo || inDemo) return
+    if (session.demo.sign_in_url) nav.replace(session.demo.sign_in_url)
+    else { setDemoEntered(true); setInDemo(true) }            // no sign-in page configured (local): straight in
+  }, [session, inDemo])
 
   if (!session) {
     return sessionError ? <div className="page"><div className="banner">{sessionError}</div></div> : <div className="page"><div className="skeleton" style={{ height: 200 }} /></div>
@@ -102,30 +120,49 @@ export default function App() {
   if ((session.auth === 'proxy' || session.auth === 'cloudflare') && !session.user) {
     return <div className="page"><div className="banner">You are not signed in. Open this app through your company sign-in link.</div></div>
   }
-  return <Dashboard session={session} />
+  if (session.demo && !inDemo) return <div className="page"><div className="skeleton" style={{ height: 200 }} /></div>
+  const signIn = session.demo?.sign_in_url
+  return <Dashboard session={session} onExitDemo={signIn ? () => { setDemoEntered(false); nav.assign(signIn) } : undefined} />
 }
 
-function Dashboard({ session }: { session: Session }) {
+function Dashboard({ session, onExitDemo }: { session: Session; onExitDemo?: () => void }) {
   const [people, setPeople] = useState<Person[]>([])
   const [me, setMe] = useState('')
   const [data, setData] = useState<Dashboard | null>(null)
+  const [myData, setMyData] = useState<MyData | null>(null)   // the Me dashboard's numbers, for the space header
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [bugDays, setBugDays] = useState<number>(30)
+  const isAdmin = session.is_admin !== false
+  const homeTab: Tab = isAdmin ? 'overview' : 'mine'
   const [tab, setTabState] = useState<Tab>(() => {
     const h = window.location.hash.replace('#', '') as Tab
-    return TABS.includes(h) ? h : 'overview'
+    return TABS.includes(h) && (isAdmin || !TEAM_TABS.includes(h)) ? h : homeTab
   })
+  // Which dashboard is shown. Non-admins only ever have "me". Time log + Naming guide belong to both.
+  const [view, setView] = useState<View>(() => (!isAdmin || tab === 'mine' ? 'me' : 'team'))
   const setTab = useCallback((t: Tab) => {
     setTabState(t)
-    window.history.replaceState(null, '', t === 'overview' ? window.location.pathname : `#${t}`)
-  }, [])
+    if (t === 'mine') setView('me')
+    else if (TEAM_TABS.includes(t)) setView('team')
+    window.history.replaceState(null, '', t === homeTab ? window.location.pathname : `#${t}`)
+  }, [homeTab])
+  const [myRefresh, setMyRefresh] = useState(0)
+  // in-app links (e.g. "Open your Time log" in a chat answer) change the #hash: follow them
+  useEffect(() => {
+    const onHash = () => {
+      const h = window.location.hash.replace('#', '') as Tab
+      if (TABS.includes(h) && (isAdmin || !TEAM_TABS.includes(h))) setTab(h)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [setTab, isAdmin])
   const [chatOpen, setChatOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
   const closeProfile = useCallback(() => setProfileOpen(false), [])
   const [drillReq, setDrillReq] = useState<DrillRequest | null>(null)
   const closeDrill = useCallback(() => setDrillReq(null), [])
-  const chat = useChat(me)
+  const chat = useChat(me, session.demo ?? null)
   const theme = useTheme()
 
   useEffect(() => {
@@ -149,16 +186,16 @@ function Dashboard({ session }: { session: Session }) {
       .catch((e: Error) => { if (!quiet) setError(e.message) })
       .finally(() => { if (!quiet) setLoading(false) })
   }, [bugDays])
-  useEffect(() => { load() }, [load])
+  useEffect(() => { if (isAdmin) load() }, [load, isAdmin])
   // Stay current without clicking Refresh: every 2 minutes while the tab is visible, and when you come back to it.
   useEffect(() => {
     const tick = () => {
-      if (document.visibilityState === 'visible' && Date.now() - lastLoad.current > 60_000) load(false, true)
+      if (isAdmin && document.visibilityState === 'visible' && Date.now() - lastLoad.current > 60_000) load(false, true)
     }
     const id = setInterval(tick, 120_000)
     document.addEventListener('visibilitychange', tick)
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick) }
-  }, [load])
+  }, [load, isAdmin])
 
   const ask = (q: string) => { setChatOpen(true); chat.ask(q) }
   const closeChat = useCallback(() => setChatOpen(false), [])
@@ -166,7 +203,7 @@ function Dashboard({ session }: { session: Session }) {
   const goHome = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
     e.preventDefault()
-    setTab('overview')
+    setTab(view === 'me' ? 'mine' : homeTab)
     setDrillReq(null)
     setChatOpen(false)
     window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -179,7 +216,7 @@ function Dashboard({ session }: { session: Session }) {
   const alerts = useMemo(() => (data ? buildAlerts(data) : []), [data])
   const bottleneck = useMemo(() => data && [...data.sprint.pipeline].sort((a, b) => b.count - a.count)[0], [data])
 
-  const tabs: { id: Tab; label: string; badge?: number }[] = [
+  const teamTabs: { id: Tab; label: string; badge?: number }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'sprints', label: 'Sprints' },
     { id: 'bugs', label: 'Bugs', badge: data?.bugs.open },
@@ -188,15 +225,37 @@ function Dashboard({ session }: { session: Session }) {
     { id: 'timelog', label: 'Time log' },
     { id: 'guide', label: 'Naming guide' },
   ]
+  const myTabs: { id: Tab; label: string; badge?: number }[] = [
+    { id: 'mine', label: 'My dashboard' }, { id: 'timelog', label: 'Time log' }, { id: 'guide', label: 'Naming guide' },
+  ]
+  const tabs = view === 'team' ? teamTabs : myTabs
+
+  // The space header: the team's sprint pipeline on the admin view, your own tickets on "Me"
+  const orbit = useMemo(() => {
+    const sprintName = (names: string[]) => (names.length ? names[0] + (names.length > 1 ? ` +${names.length - 1}` : '') : 'No active sprint')
+    if (view === 'team') {
+      if (!data) return { stages: [] as OrbitStage[], done: 0, total: 0, center: 'Reading Jira…', caption: 'Reading your Jira' }
+      return { stages: [...data.sprint.pipeline, { status: 'Done', count: data.sprint.done }], done: data.sprint.done, total: data.sprint.total, center: sprintName(data.sprint.names),
+        caption: `${sprintName(data.sprint.names)}: ${data.sprint.done} of ${data.sprint.total} tickets done; ` +
+          data.sprint.pipeline.map((p) => `${p.status} ${p.count}`).join(', ') }
+    }
+    const by = myData?.right_now?.by_stage ?? {}
+    const stages: OrbitStage[] = [['not_started', 'Not started'], ['being_worked_on', 'Being worked on'], ['waiting_for_release', 'Waiting for release']]
+      .map(([k, label]) => ({ status: label, count: by[k] ?? 0 }))
+    const s = myData?.sprint, done = s?.done ?? 0, total = s?.assigned ?? 0
+    if (myData) stages.push({ status: 'Done this sprint', count: done })
+    const center = myData ? (meName ? `${meName.split(' ')[0]}'s sprint` : 'Your sprint') : 'Reading Jira…'
+    return { stages, done, total, center, caption: `${center}: ${done} of ${total} sprint tickets done; ` + stages.map((x) => `${x.status} ${x.count}`).join(', ') }
+  }, [view, data, myData, meName])
 
   return (
     <div className="app">
       <header className="topbar">
         <a className="brand" href="/" aria-label="Jira Pulse home" onClick={goHome}>
-          <span className="logo" aria-hidden>◆</span>
+          <img className="logo" src="/favicon.svg" alt="" aria-hidden />
           <span className="brand-name">Jira Pulse</span>
         </a>
-        <AskBar onAsk={ask} busy={chat.busy} />
+        <AskBar onAsk={ask} busy={chat.busy} demo={chat.demo} />
         <div className="top-actions">
           {session.can_pick_person ? (
             <select value={me} onChange={(e) => setMe(e.target.value)} aria-label="I am">
@@ -214,6 +273,12 @@ function Dashboard({ session }: { session: Session }) {
               {ProfileIcon}
             </button>
           )}
+          {session.demo && onExitDemo && (
+            // the live demo: leave it the way you'd sign out (back to its sign-in screen)
+            <button type="button" className="exit-demo-btn" onClick={onExitDemo} title="Leave the live demo" aria-label="Exit demo">
+              {SignOutIcon}<span>Exit demo</span>
+            </button>
+          )}
           {session.auth === 'password' && (
             <button className="icon-btn" title="Sign out" aria-label="Sign out"
               onClick={() => { logout().finally(() => window.location.reload()) }}>{SignOutIcon}</button>
@@ -226,33 +291,51 @@ function Dashboard({ session }: { session: Session }) {
             title={`Theme: ${theme.theme === 'system' ? 'follows your system' : theme.theme} (click to change)`}>
             <span aria-hidden>{theme.theme === 'system' ? '◐' : theme.theme === 'light' ? '☀' : '☾'}</span>
           </button>
-          <button className="icon-btn" onClick={() => load(true)} disabled={loading} title="Refresh from Jira" aria-label="Refresh">
-            <span className={loading ? 'spin' : ''}>↻</span>
+          <button className="icon-btn" onClick={() => (view === 'team' ? load(true) : setMyRefresh((n) => n + 1))}
+            disabled={view === 'team' && loading} title="Refresh from Jira" aria-label="Refresh">
+            <span className={view === 'team' && loading ? 'spin' : ''}>↻</span>
           </button>
         </div>
       </header>
 
       <main className="page">
+        {session.demo && (
+          <div className="demo-banner" role="note">
+            <b>Live demo</b> · {session.demo.company} is a made-up company and every ticket is invented. Pick anyone in the
+            name menu (top right) to see their own dashboard; Ask Jira answers {session.demo.questions_per_day} questions a day per browser.
+            {onExitDemo && <> <button type="button" className="link-btn demo-exit" onClick={onExitDemo}>Exit demo</button></>}
+          </div>
+        )}
         {error && <div className="banner">{error}</div>}
 
-        <section className="hero">
-          <div>
+        <section className="hero hero-space">
+          <div className="hero-text">
+            <p className="hero-eyebrow">{view === 'me' ? 'Your mission control' : 'Sprint mission control'} · live from Jira</p>
             <h1>{greeting(meName)}</h1>
             <p className="hero-sub">
-              {data
+              {view === 'me'
+                ? 'Your work, your time and your numbers, live from Jira'
+                : data
                 ? <>{data.sprint.names[0] ?? 'No active sprint'} · {data.sprint.open} open issues · updated {new Date(data.generated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</>
                 : 'Reading your Jira…'}
             </p>
+            {isAdmin && (
+              <div className="segmented view-switch" role="group" aria-label="Dashboard">
+                <button aria-pressed={view === 'team'} onClick={() => setTab('overview')}>Team (admin)</button>
+                <button aria-pressed={view === 'me'} onClick={() => setTab('mine')}>Me</button>
+              </div>
+            )}
+            {view === 'team' && alerts.length > 0 && (
+              <div className="briefing">
+                {alerts.slice(0, 3).map((a) => (
+                  <button key={a.title} className={`brief brief-${a.tone}`} onClick={() => a.tab && setTab(a.tab)}>
+                    <Status tone={a.tone}>{a.title}</Status>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          {alerts.length > 0 && (
-            <div className="briefing">
-              {alerts.slice(0, 3).map((a) => (
-                <button key={a.title} className={`brief brief-${a.tone}`} onClick={() => a.tab && setTab(a.tab)}>
-                  <Status tone={a.tone}>{a.title}</Status>
-                </button>
-              ))}
-            </div>
-          )}
+          <SprintOrbit {...orbit} />
         </section>
 
         <nav className="tabs" aria-label="Sections">
@@ -261,7 +344,7 @@ function Dashboard({ session }: { session: Session }) {
               {t.label}{t.badge != null && <span className="badge">{t.badge}</span>}
             </button>
           ))}
-          {tab === 'guide' || tab === 'sprints' || tab === 'timelog' ? null : tab !== 'people' ? (
+          {tab === 'guide' || tab === 'sprints' || tab === 'timelog' || tab === 'mine' ? null : tab !== 'people' ? (
             <div className="period" title="Applies to bugs, ticket titles and worklogs">
               <span className="muted small" aria-live="polite">{loading && data ? `Loading ${bugDays} days…` : 'Period'}</span>
               <div className="segmented" role="group" aria-label="Period" aria-busy={loading}>
@@ -276,7 +359,9 @@ function Dashboard({ session }: { session: Session }) {
           )}
         </nav>
 
-        {tab === 'guide' ? (
+        {tab === 'mine' ? (
+          <div className="grid" key="mine"><MyDashboard me={me} refreshKey={myRefresh} ask={ask} openTimeLog={() => setTab('timelog')} drill={setDrillReq} onData={setMyData} /></div>
+        ) : tab === 'guide' ? (
           <div className="grid" key="guide"><Guide ask={ask} /></div>
         ) : tab === 'sprints' ? (
           <div className="grid" key="sprints"><Sprints ask={ask} drill={setDrillReq} /></div>

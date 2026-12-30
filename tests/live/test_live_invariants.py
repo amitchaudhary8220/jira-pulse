@@ -50,7 +50,7 @@ def dash30(api):
 def test_page_and_basic_endpoints(api):
     assert "<title>Jira Pulse</title>" in api.get("/").text
     assert len(get(api, "/api/people")["people"]) > 0
-    assert len(get(api, "/api/projects")) >= 10
+    assert len(get(api, "/api/projects")) >= int(os.getenv("LIVE_MIN_PROJECTS", "10"))   # the demo has 4
 
 
 def test_bad_requests_are_400_not_500(api):
@@ -160,18 +160,20 @@ def test_every_sprint_in_the_dropdown_loads_and_adds_up(api, sprints):
         say = problems.append
         if r["sprint"]["name"] != name:
             say(f"{name}: dropdown loaded {r['sprint']['name']}")
-        outcomes = sum(t[o] for o in ("released", "done_after", "dev_complete", "in_progress", "not_started"))
+        outcomes = sum(t[o] for o in ("released", "done_after", "dev_complete", "in_progress", "not_started", "dropped"))
         if outcomes != t["in_sprint"]:
             say(f"{name}: outcomes add to {outcomes}, not {t['in_sprint']}")
-        if t["not_delivered"] != t["in_sprint"] - t["released"]:
-            say(f"{name}: not delivered {t['not_delivered']} != {t['in_sprint']} - {t['released']}")
-        if t["in_sprint"] and t["delivered_pct"] != round(100 * t["released"] / t["in_sprint"]):
+        meant = t["in_sprint"] - t["dropped"]          # dropped (Invalid / Declined...) is left out of delivery
+        if t["not_delivered"] != meant - t["released"]:
+            say(f"{name}: not delivered {t['not_delivered']} != {meant} - {t['released']}")
+        if meant and t["delivered_pct"] != round(100 * t["released"] / meant):
             say(f"{name}: delivered % {t['delivered_pct']} is wrong")
         if sum(p["total"] for p in r["by_project"]) != t["in_sprint"]:
             say(f"{name}: projects add to {sum(p['total'] for p in r['by_project'])}, not {t['in_sprint']}")
 
         for params, expected in [({"outcome": "released"}, t["released"]), ({"outcome": "not_delivered"}, t["not_delivered"]),
-                                 ({"flag": "carried_over"}, t["carried_over"]), ({"flag": "added_mid_sprint"}, t["added_mid_sprint"])]:
+                                 ({"flag": "carried_over"}, t["carried_over"]), ({"flag": "added_mid_sprint"}, t["added_mid_sprint"]),
+                                 ({"outcome": "dropped"}, t["dropped"])]:
             got = drill(api, "sprint_outcome", sprint=name, **params)["total"]
             if got != expected:
                 say(f"{name}: tile {params} says {expected}, its list has {got}")
@@ -186,8 +188,8 @@ def test_every_sprint_in_the_dropdown_loads_and_adds_up(api, sprints):
         for tr in r["trend"]:
             if tr["name"] == name:
                 slack = max(3, t["in_sprint"] // 100) if running else 0      # the running sprint moves while we look
-                if abs(tr["delivered"] - t["released"]) > slack or abs(tr["total"] - t["in_sprint"]) > slack:
-                    say(f"{name}: trend {tr['delivered']}/{tr['total']} vs tiles {t['released']}/{t['in_sprint']}")
+                if abs(tr["delivered"] - t["released"]) > slack or abs(tr["total"] - meant) > slack:
+                    say(f"{name}: trend {tr['delivered']}/{tr['total']} vs tiles {t['released']}/{meant}")
     assert not problems, f"{len(problems)} problem(s) across {len(sprints)} sprints:\n" + "\n".join(problems)
 
 

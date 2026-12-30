@@ -1,3 +1,4 @@
+import type { DemoInfo } from '../api'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -11,11 +12,11 @@ type Message =
 
 const SUGGESTIONS = [
   'What am I working on?',
-  'How many bugs in Form Builder this month?',
+  'How many bugs are in my projects this month?',
   'What did we deliver in the last sprint?',
   'Which developers are free right now?',
   'Who is not following the ticket naming standard?',
-  'Form builder me kitne open bugs hain?',
+  'Mere assigned projects me kitne open bugs hain?',
 ]
 
 export type Conversation = {
@@ -43,8 +44,10 @@ const toMessages = (saved: SavedMessage[]): Message[] => saved.map((m) => (m.rol
   : { role: 'bot', text: m.text, tools: m.tools ?? [], seconds: m.seconds ?? 0 }))
 
 /** Chat state lives in a hook so dashboard cards can push questions into it. */
-export function useChat(me: string) {
+export function useChat(me: string, initialDemo: DemoInfo | null = null) {
   const [all, setAll] = useState<Conversation[]>([])
+  const [demo, setDemo] = useState<DemoInfo | null>(initialDemo)     // demo: questions left today (this browser)
+  useEffect(() => { setDemo(initialDemo) }, [initialDemo])
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const allRef = useRef(all)
@@ -123,11 +126,13 @@ export function useChat(me: string) {
         r = await sendChat(question, convId, me, history)
       }
       const done = r
+      if (done.demo) setDemo(done.demo)
       patchBot((m) => ({ ...m, text: done.answer, tools: done.tools, streaming: false, status: undefined,
         seconds: (performance.now() - started) / 1000 }))
       update(convId, (c) => ({ ...c, updatedAt: Date.now() }))
       void refresh()                                          // the server saved it (and may have dropped the LRU chat)
     } catch (e) {
+      if ((e as { status?: number }).status === 429) setDemo((d) => (d ? { ...d, questions_left: 0 } : d))
       update(convId, (c) => ({ ...c, messages: [...c.messages.filter((m) => !(m.role === 'bot' && m.id === botId)),
         { role: 'error', text: (e as Error).message, question }] }))
     } finally {
@@ -167,7 +172,7 @@ export function useChat(me: string) {
     loading: current !== null && !current.loaded,
     busy: busyId !== null,                       // one question at a time
     thinkingHere: busyId !== null && busyId === currentId,
-    ask, reset: newChat, newChat, open, remove, conversations, currentId, busyId, wouldRemove,
+    ask, reset: newChat, newChat, open, remove, conversations, currentId, busyId, wouldRemove, demo,
   }
 }
 
@@ -216,9 +221,10 @@ function VoiceControls({ voice, busy }: { voice: ReturnType<typeof useSpeech>; b
  * A message box like ChatGPT / Claude: grows with the text (up to `maxRows` lines, then scrolls),
  * Enter sends, Shift+Enter adds a line, and Enter while an input method is composing (e.g. Hindi typing) does not send.
  */
-function Composer({ label, placeholder, busy, onSend, maxRows = 8, variant, autoFocus }: {
+function Composer({ label, placeholder, busy, onSend, maxRows = 8, variant, autoFocus, maxLength, locked }: {
   label: string; placeholder: string; busy: boolean; onSend: (text: string) => void
   maxRows?: number; variant: 'bar' | 'chat'; autoFocus?: boolean
+  maxLength?: number; locked?: string           // demo: question length cap, and the reason asking is closed
 }) {
   const [text, setText] = useState('')
   const ref = useRef<HTMLTextAreaElement>(null)
@@ -238,7 +244,7 @@ function Composer({ label, placeholder, busy, onSend, maxRows = 8, variant, auto
   useEffect(() => { if (autoFocus) ref.current?.focus() }, [autoFocus])
 
   const send = () => {
-    if (!text.trim() || busy || voice.listening) return
+    if (!text.trim() || busy || voice.listening || locked) return
     onSend(text)
     setText('')
   }
@@ -261,14 +267,16 @@ function Composer({ label, placeholder, busy, onSend, maxRows = 8, variant, auto
           onChange={(e) => setText(e.target.value)}
           onKeyDown={onKeyDown}
           readOnly={voice.listening}
-          placeholder={voice.listening ? 'Listening… speak in English, e.g. “how many bugs are open in Form Builder?”' : placeholder}
+          disabled={Boolean(locked)}
+          maxLength={maxLength}
+          placeholder={locked || (voice.listening ? 'Listening… speak in English, e.g. “how many bugs are open in Form Builder?”' : placeholder)}
           aria-label={label}
           enterKeyHint="send"
         />
         <div className="composer-actions">
           <VoiceControls voice={voice} busy={busy} />
           <button type="submit" className="icon-round send" aria-label="Send" title="Send (Enter) · new line: Shift+Enter"
-            disabled={busy || !text.trim() || voice.listening}>
+            disabled={busy || !text.trim() || voice.listening || Boolean(locked)}>
             {busy ? <span className="send-spinner" aria-hidden /> : Icon.send}
           </button>
         </div>
@@ -284,13 +292,17 @@ function Composer({ label, placeholder, busy, onSend, maxRows = 8, variant, auto
 }
 
 /** The top "Ask Jira" bar: type (multi-line is fine) or speak; opens the conversation. */
-export function AskBar({ onAsk, busy }: { onAsk: (q: string) => void; busy: boolean }) {
+export function AskBar({ onAsk, busy, demo }: { onAsk: (q: string) => void; busy: boolean; demo?: DemoInfo | null }) {
   return (
     <div className="askbar-wrap">
-      <Composer variant="bar" label="Ask Jira" placeholder="Ask Jira anything… in English or Hindi" busy={busy} onSend={onAsk} maxRows={5} />
+      <Composer variant="bar" label="Ask Jira" placeholder="Ask Jira anything… in English or Hindi" busy={busy} onSend={onAsk} maxRows={5}
+        maxLength={demo?.max_question_chars} locked={demoLocked(demo)} />
     </div>
   )
 }
+
+const demoLocked = (demo?: DemoInfo | null) =>
+  demo && demo.questions_left <= 0 ? "You've used today's demo questions. The dashboards still work." : undefined
 
 // ------------------------------------------------------------------ messages
 function CopyButton({ text }: { text: string }) {
@@ -328,7 +340,10 @@ function BotMessage({ m }: { m: Extract<Message, { role: 'bot' }> }) {
         <div className="md">
           <Markdown remarkPlugins={[remarkGfm]}
             components={{
-              a: (props) => <a {...props} target="_blank" rel="noreferrer" />,
+              // links inside Jira Pulse (e.g. "/#timelog") switch the tab here; everything else opens a new tab
+              a: ({ node: _node, href, ...props }) => href?.startsWith('/#')
+                ? <a {...props} href={href} className="chat-app-link" />
+                : <a {...props} href={href} target="_blank" rel="noreferrer" />,
               table: (props) => <div className="md-table"><table {...props} /></div>,
             }}>
             {m.text}
@@ -436,7 +451,7 @@ export function ChatPanel({ chat, meName, asLabel, open, onClose }: {
             <span className="avatar small" aria-hidden>✦</span>
             <div>
               <h2>Ask Jira</h2>
-              <p className="card-sub">Live Jira data · asking as {asLabel || meName || '…'}</p>
+              <p className="card-sub">{chat.demo ? `Demo data (${chat.demo.company}, made up)` : 'Live Jira data'} · asking as {asLabel || meName || '…'}</p>
             </div>
           </div>
           <div className="card-actions">
@@ -510,7 +525,12 @@ export function ChatPanel({ chat, meName, asLabel, open, onClose }: {
         <div className="chat-footer">
           <div className="chat-column">
             <Composer variant="chat" label="Your question" placeholder={messages.length ? 'Ask a follow-up…' : 'Message Ask Jira…'}
-              busy={busy} onSend={ask} autoFocus={open} />
+              busy={busy} onSend={ask} autoFocus={open} maxLength={chat.demo?.max_question_chars} locked={demoLocked(chat.demo)} />
+            {chat.demo && (
+              <p className="demo-allowance" role="status">
+                Demo: <b>{chat.demo.questions_left}</b> of {chat.demo.questions_per_day} questions left today in this browser
+              </p>
+            )}
           </div>
         </div>
         </div>

@@ -1,4 +1,30 @@
-# Jira PM Agent (learning project 5)
+# Jira Pulse: an AI PM assistant for Jira
+
+![Python](https://img.shields.io/badge/Python-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-009688) ![React](https://img.shields.io/badge/React_+_TypeScript-3178C6) ![OpenAI Agents SDK](https://img.shields.io/badge/OpenAI_Agents_SDK-412991) ![Jira API](https://img.shields.io/badge/Jira_REST_API-0052CC)
+
+A team dashboard and chat agent over Jira, **built for a real product team**: ask in plain English (or Hinglish, by voice) and get exact numbers, with every number computed in code, never by the LLM.
+
+**Live demo:** [jira-pulse-demo.jarvis-consulting.workers.dev](https://jira-pulse-demo.jarvis-consulting.workers.dev) (made-up "Acme Labs" data, no sign-in)
+&nbsp;·&nbsp; **Team app:** [jira-pulse.jarvis-consulting.workers.dev](https://jira-pulse.jarvis-consulting.workers.dev) (real company Jira, behind Google sign-in for the team only)
+
+| Team view | My view (`/#mine`) |
+|---|---|
+| ![Team view: sprint orbit, pipeline and charts](docs/screenshots/team.png) | ![My view: my tickets and stages](docs/screenshots/mine.png) |
+
+_Screenshots from the public demo (made-up data)._
+
+## Highlights
+
+- **The LLM never counts:** the agent picks a tool, plain Python gets the exact figures from the Jira REST API (read-only), and the LLM only writes the answer.
+- **Dashboard:** sprint delivery, bugs, workload, naming-standard and worklog checks; click any chart to list the actual tickets.
+- **Sprint orbit header:** each workflow stage is an orbit around the sprint planet, with hover tooltips and a legend linked both ways.
+- **Chat with history:** per-person chats saved on the server, with voice input in Hinglish or Hindi.
+- **Production setup:** Docker on an Oracle Cloud VM, Caddy with HTTPS, Google sign-in through oauth2-proxy (company domain only), and a Cloudflare Worker for a fixed address.
+- **Tested:** pytest for the backend and Vitest for the frontend, plus a browser check that compares every number on screen with the API.
+
+---
+
+### Jira PM Agent (learning project 5)
 
 A chat agent that answers product managers' questions from Jira:
 
@@ -67,6 +93,8 @@ src/jira_pm/
   roster.py        team list (team.yaml, or automatic: recent assignees)
   metrics.py       the answers: person_issues, feature_bugs, feature_developers,
                    free_developers, inactive_people, naming_compliance, worklog_quality,
+                   time_logged / person_activity (one person) + team_hours (everyone, ranked),
+                   any date range ("30 days before 5 Nov", "5 nov se pehle 15 din"),
                    dashboard, list_features, search_issues
   naming.py        naming-standard + worklog-convention rules (plain regex, easy to edit)
   agent.py         Agents SDK: tools + system prompt + Chat (conversation memory)

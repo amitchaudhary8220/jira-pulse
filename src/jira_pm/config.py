@@ -32,9 +32,17 @@ class Settings:
     roster_path: Path = PROJECT_ROOT / "team.yaml"
     # Worklog categories the team uses: "[Dev] Add version filter to report"
     worklog_tags: list[str] = field(default_factory=lambda: list(DEFAULT_WORKLOG_TAGS))
+    demo: bool = False                          # JIRA_MODE=demo: a made-up company in memory, no real Jira at all
 
     @classmethod
     def from_env(cls) -> "Settings":
+        if os.getenv("JIRA_MODE", "").lower() == "demo":
+            # the public demo: never read (or keep) real Jira credentials, even if they are in .env
+            return cls(jira_base_url="/demo-jira", jira_email="", jira_api_token="", demo=True,
+                       inception_api_key=os.getenv("INCEPTION_API_KEY", ""),
+                       inception_model=os.getenv("INCEPTION_MODEL", "mercury-2.5"),
+                       llm_reasoning=os.getenv("LLM_REASONING", "none"),
+                       roster_path=PROJECT_ROOT / "data" / "demo" / "team.yaml")
         missing = [k for k in ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN") if not os.getenv(k)]
         if missing:
             raise SystemExit(f"Missing in .env: {', '.join(missing)}  (see .env.example)")

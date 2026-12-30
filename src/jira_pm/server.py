@@ -15,8 +15,10 @@ JS comparison: an Express app with middleware (auth, headers, logging) in front 
 caches live in memory, so run ONE server process (no --workers); swap for Redis if you ever need more.
 """
 
+import html
 import json
 import logging
+import re
 import os
 from contextlib import asynccontextmanager
 import threading
@@ -24,7 +26,7 @@ import time
 import uuid
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from datetime import date, datetime, timedelta
 
@@ -37,7 +39,7 @@ from .history import ChatStore
 from .jira_client import JiraError
 from .metrics import PMService
 from .roster import Person
-from .security import (COOKIE, PUBLIC_API, AuthConfig, RateLimiter, email_from_request, make_cookie, password_ok,
+from .security import (COOKIE, PUBLIC_API, AuthConfig, RateLimiter, TokenBudget, email_from_request, make_cookie, password_ok,
                        security_headers)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -50,12 +52,17 @@ if auth.production and _problems:
     raise SystemExit("Refusing to start in production:\n  - " + "\n  - ".join(_problems))
 for _p in _problems:
     log.warning("not production-safe: %s", _p)
+if auth.mode == "demo" and not settings.demo:
+    # no-login mode in front of a REAL Jira would publish company data: refuse, also in development
+    raise SystemExit("AUTH_MODE=demo needs JIRA_MODE=demo (the made-up Acme Labs company). Refusing to start.")
 
 service = PMService.from_settings(settings)
 agent = build_agent(settings)
 limiter = RateLimiter()
+tokens = TokenBudget()                  # demo mode: LLM tokens per browser per day
+DEMO_COOKIE = "jp_demo"                 # demo mode: an anonymous per-browser id (all tabs share it)
 # Chat history (SQLite file). In Docker it lives on the ./data volume, so it survives restarts and redeploys.
-store = ChatStore(os.getenv("HISTORY_DB", str(PROJECT_ROOT / "data" / "chats.sqlite3")),
+store = ChatStore(os.getenv("HISTORY_DB", str(PROJECT_ROOT / "data" / ("demo/chats.sqlite3" if settings.demo else "chats.sqlite3"))),
                   retention_days=int(os.getenv("HISTORY_RETENTION_DAYS", "90")))
 sessions: dict[str, Chat] = {}          # insertion-ordered: oldest first
 MAX_SESSIONS = 300
@@ -68,6 +75,8 @@ async def lifespan(_app):
     log.info("Jira Pulse %s starting: env=%s auth=%s", VERSION, auth.env, auth.mode)
     if os.getenv("WARM_DASHBOARD", "1") == "1":
         threading.Thread(target=_keep_dashboard_warm, daemon=True, name="dashboard-warmer").start()
+    if CHANGE_POLL_S > 0:
+        threading.Thread(target=_watch_changes, daemon=True, name="change-watcher").start()
     yield
 
 
@@ -92,6 +101,64 @@ def _warm_sprints():
             break
 
 
+# ------------------------------------------------------------------ change watcher
+# Every CHANGE_POLL_SECONDS, ask Jira which tickets changed and drop the cached personal views of everyone they touch,
+# so a status move or reassignment shows on "Me" within about a minute (no Jira admin needed, unlike a webhook).
+CHANGE_POLL_S = int(os.getenv("CHANGE_POLL_SECONDS", "45"))
+
+
+# Background work (warm-up, change watcher) runs only while it helps: in working hours, or while someone used the
+# app recently. Idle nights and weekends then cost no Jira calls, CPU or memory on the small free VM.
+WORK_HOURS = (9, 20)                                   # Mon-Fri, in the Jira timezone (Asia/Kolkata)
+IDLE_AFTER_S = int(os.getenv("WARM_IDLE_AFTER_SECONDS", "1800"))
+_last_use = [0.0]                                      # last API call by a person (not the health check)
+
+
+def _in_use() -> bool:
+    try:
+        now = datetime.now(service.jira_tz())
+    except Exception:  # noqa: BLE001 - no timezone yet: treat as working hours
+        return True
+    working = now.weekday() < 5 and WORK_HOURS[0] <= now.hour < WORK_HOURS[1]
+    return working or time.time() - _last_use[0] < IDLE_AFTER_S
+
+
+def _watch_changes():
+    seen: dict[str, str] = {}              # issue key -> the `updated` value already handled
+    last_ok = time.time() - 120
+    while True:
+        time.sleep(CHANGE_POLL_S)
+        if not _in_use():
+            continue
+        started = time.time()
+        try:
+            minutes = min(60, int((started - last_ok) // 60) + 2)    # overlap a little; widen after a failed round
+            forgot = 0
+            for c in service.recent_changes(minutes):
+                if seen.get(c["key"]) != c["updated"]:
+                    seen[c["key"]] = c["updated"]
+                    forgot += service.forget_people(c["people"])
+            if len(seen) > 5000:                                     # keep memory flat
+                seen.clear()
+            last_ok = started
+            if forgot:
+                log.info("change watcher: cleared %s cached views", forgot)
+        except Exception as e:  # noqa: BLE001 - never let the watcher die; the next round covers the gap
+            log.warning("change watcher failed: %s", e)
+
+
+_last_refresh: dict[str, float] = {}      # account id -> last forced refresh (protects Jira from Refresh spam)
+REFRESH_MIN_S = 10
+
+
+def _refresh_person(account_id: str) -> None:
+    """Refresh button on a personal view: forget that person's cached views (at most once every 10 seconds)."""
+    now = time.time()
+    if now - _last_refresh.get(account_id, 0) >= REFRESH_MIN_S:
+        _last_refresh[account_id] = now
+        service.forget_people([account_id])
+
+
 LIVE_PARTS = ("free_developers", "sprint_overview")   # what people change all day (status moves): re-read every minute
 WARM_EVERY_S = 60
 FULL_EVERY_ROUNDS = 4                                  # the heavier parts (bugs, naming, worklogs, inactivity): 4 minutes
@@ -102,6 +169,10 @@ def _keep_dashboard_warm():
     availability + sprint progress are re-read from Jira every minute, everything else every 4 minutes."""
     rounds = 0
     while True:
+        if not _in_use():                        # idle: no Jira calls; start with a full re-read when people return
+            rounds = 0
+            time.sleep(WARM_EVERY_S)
+            continue
         if rounds % FULL_EVERY_ROUNDS == 0:
             service.clear_dashboard_parts()      # re-read everything from Jira...
         else:
@@ -131,7 +202,50 @@ def _keep_dashboard_warm():
 # ------------------------------------------------------------------ who is calling
 def client_key(request: Request) -> str:
     user = getattr(request.state, "email", None)
+    if auth.mode == "demo":
+        return f"demo:{request.state.demo_id}"
     return user or (request.client.host if request.client else "unknown")
+
+
+VISITOR_IP_HEADER = os.getenv("VISITOR_IP_HEADER", "")   # demo behind a Cloudflare Worker: the visitor's address
+
+
+def client_ip(request: Request) -> str:
+    if VISITOR_IP_HEADER and (given := request.headers.get(VISITOR_IP_HEADER, "").strip()):
+        return given[:64]
+    return request.client.host if request.client else "unknown"
+
+
+def demo_info(request: Request) -> dict | None:
+    """Demo mode: what this browser may still ask today (questions AND tokens), shown next to the chat."""
+    if auth.mode != "demo":
+        return None
+    me = client_key(request)
+    asked = limiter.count(f"demo-q:{me}", 86400)
+    asked_ip = limiter.count(f"demo-q-ip:{client_ip(request)}", 86400)
+    tokens_left = max(0, auth.demo_tokens_per_browser - tokens.used(me))
+    out_of_budget = tokens_left <= 0 or tokens.used("demo-global") >= auth.demo_tokens_per_day
+    left = 0 if out_of_budget else max(0, min(auth.demo_questions_per_browser - asked, auth.demo_questions_per_ip - asked_ip))
+    return {"company": "Acme Labs", "questions_left": left, "questions_per_day": auth.demo_questions_per_browser,
+            "tokens_left": tokens_left, "tokens_per_day": auth.demo_tokens_per_browser,
+            "max_question_chars": auth.demo_max_question_chars,
+            "sign_in_url": os.getenv("DEMO_SIGN_IN_URL") or None}     # the team app's Google sign-in
+
+
+def _spend_tokens(request: Request, used: int) -> None:
+    if auth.mode == "demo" and used:
+        tokens.add(client_key(request), used)
+        tokens.add("demo-global", used)
+
+
+def is_admin(request: Request) -> bool:
+    return auth.is_admin(getattr(request.state, "email", None))
+
+
+def require_admin(request: Request) -> None:
+    """Team-wide data (the admin dashboard) is for ADMIN_EMAILS only; everyone else has their own dashboard."""
+    if not is_admin(request):
+        raise HTTPException(403, "The team dashboard is for admins. Your own dashboard is under \"My dashboard\".")
 
 
 def current_person(request: Request) -> Person | None:
@@ -146,7 +260,11 @@ async def guard(request: Request, call_next):
     started = time.perf_counter()
     path = request.url.path
     request.state.email = None
-    if path.startswith("/api/") and path not in PUBLIC_API and auth.mode != "none":
+    if auth.mode == "demo":
+        given = request.cookies.get(DEMO_COOKIE, "")
+        request.state.demo_id = given if re.fullmatch(r"[0-9a-f]{32}", given) else uuid.uuid4().hex
+        request.state.new_demo_id = request.state.demo_id != given
+    if path.startswith("/api/") and path not in PUBLIC_API and auth.mode not in ("none", "demo"):
         email = email_from_request(auth, request.headers, request.cookies)
         if not email:
             response = JSONResponse(status_code=401, content={"detail": "Please sign in", "auth": auth.mode})
@@ -156,6 +274,7 @@ async def guard(request: Request, call_next):
             return _finish(request, response, started)
         request.state.email = email
     if path.startswith("/api/") and path != "/api/health":
+        _last_use[0] = time.time()
         wait = limiter.hit(f"api:{client_key(request)}", auth.api_per_minute, 60)
         if wait:
             return _finish(request, JSONResponse(status_code=429, content={"detail": f"Too many requests - try again in {wait}s"}), started)
@@ -171,6 +290,9 @@ def _finish(request: Request, response: Response, started: float) -> Response:
     https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     for k, v in security_headers(auth.production, https).items():
         response.headers.setdefault(k, v)
+    if getattr(request.state, "new_demo_id", False):
+        response.set_cookie(DEMO_COOKIE, request.state.demo_id, max_age=365 * 86400, httponly=True, samesite="lax",
+                            secure=https, path="/")
     if request.url.path.startswith("/api/"):
         log.info("%s %s %s %.0fms user=%s", request.method, request.url.path, response.status_code,
                  (time.perf_counter() - started) * 1000, getattr(request.state, "email", None) or "-")
@@ -187,16 +309,21 @@ async def jira_error(_request: Request, exc: JiraError):
 _health = {"at": 0.0, "jira": "unknown"}
 
 
+def _check_jira() -> None:
+    try:
+        service.jira.myself()
+        _health["jira"] = "ok"
+    except Exception as e:  # noqa: BLE001
+        _health["jira"] = f"error: {str(e)[:120]}"
+
+
 @app.get("/api/health")
-def health():
-    """For uptime monitors and the watchdog. Checks Jira at most once a minute."""
+async def health():
+    """For uptime monitors and the watchdog: answers at once (on the event loop, never waiting for a worker thread
+    or Jira), so "unhealthy" means the process is really stuck. Jira is re-checked in the background once a minute."""
     if time.time() - _health["at"] > 60:
-        try:
-            service.jira.myself()
-            _health["jira"] = "ok"
-        except Exception as e:  # noqa: BLE001
-            _health["jira"] = f"error: {str(e)[:120]}"
         _health["at"] = time.time()
+        threading.Thread(target=_check_jira, daemon=True, name="health-jira").start()
     return {"ok": True, "version": VERSION, "env": auth.env, "auth": auth.mode, "jira": _health["jira"],
             "llm": bool(settings.inception_api_key), "uptime_s": int(time.time() - STARTED)}
 
@@ -211,7 +338,9 @@ def session_info(request: Request):
             "user": {"email": email, "name": person.name if person else None,
                      "account_id": person.account_id if person and not person.account_id.startswith("email:") else None,
                      "jira_linked": bool(person and not person.account_id.startswith("email:"))} if email else None,
-            "can_pick_person": auth.mode == "none",
+            "can_pick_person": auth.mode in ("none", "demo"),
+            "is_admin": auth.is_admin(email),
+            "demo": demo_info(request),
             "logout_url": auth.logout_url if auth.mode in ("proxy", "cloudflare") else None}
 
 
@@ -251,20 +380,25 @@ def logout(response: Response):
 def people(request: Request):
     me = current_person(request) or service.me()
     roster = service.roster()
-    return {"me": me.account_id, "me_name": me.name, "source": roster.source, "locked": auth.mode != "none",
-            "people": [{"account_id": p.account_id, "name": p.name, "role": p.role} for p in roster.people]}
+    listed = roster.people if is_admin(request) else [p for p in roster.people if p.account_id == me.account_id]
+    return {"me": me.account_id, "me_name": me.name, "source": roster.source, "locked": auth.mode not in ("none", "demo"),
+            "people": [{"account_id": p.account_id, "name": p.name, "role": p.role} for p in listed]}
 
 
 @app.get("/api/profile")
-def my_profile(request: Request, me_account_id: str | None = None):
+def my_profile(request: Request, me_account_id: str | None = None, refresh: bool = False):
     """The signed-in person's OWN profile (Jira identity + their Jira activity). Nobody can open someone else's here.
     Without login (local development) it's the "I am" person."""
     signed_in = current_person(request)
     if signed_in is not None:
+        if refresh:
+            _refresh_person(signed_in.account_id)
         return service.profile(signed_in, request.state.email)
     me = service.me()
     if me_account_id and me_account_id != me.account_id:
         me = service.roster().by_id().get(me_account_id, me)
+    if refresh:
+        _refresh_person(me.account_id)
     return service.profile(me)
 
 
@@ -366,9 +500,75 @@ def days_param():
 
 
 @app.get("/api/dashboard")
-def dashboard(bug_days: int = days_param(), refresh: bool = False):
-    """Numbers for the dashboard page. Cached 5 minutes; refresh=true forces a reload from Jira."""
+def dashboard(request: Request, bug_days: int = days_param(), refresh: bool = False):
+    """Numbers for the TEAM (admin) dashboard. Cached 5 minutes; refresh=true forces a reload from Jira."""
+    require_admin(request)
     return service.dashboard(bug_days=bug_days, refresh=refresh)
+
+
+@app.get("/api/me/dashboard")
+def my_dashboard(request: Request, me_account_id: str | None = None, refresh: bool = False):
+    """The personal dashboard: the signed-in person's own work, time, sprint and quality numbers.
+    refresh=true (the Refresh button) re-reads Jira instead of the 1-minute cache."""
+    owner, me = chat_owner(request, me_account_id)
+    if refresh and not me.account_id.startswith("email:"):
+        _refresh_person(me.account_id)
+    email = getattr(request.state, "email", None)
+    if me.account_id.startswith("email:"):
+        return {"linked": False, "email": email,
+                "note": "No Jira account was found for your email, so there is no Jira work to show."}
+    today = datetime.now(service.jira_tz()).date()
+    monday = today - timedelta(days=today.weekday())
+    profile = service.profile(me, email)
+    week = service.time_log(me, start=monday, end=today)
+    bugs = service.person_issues(None, "open", "assignee", me, issue_type="Bug")
+    saved = store.day_reasons(owner, week["from"], week["to"])
+    week_rows = sorted(({**r, "reason": saved.get(r["date"])} for r in week["rows"]), key=lambda r: r["date"])
+    return {
+        "linked": True, "name": profile.get("name"), "email": profile.get("email"), "avatar": profile.get("avatar"),
+        "today": today.isoformat(), "as_of": profile.get("as_of"),
+        "today_row": next((r for r in week_rows if r["date"] == today.isoformat()), None),
+        "week": {"from": week["from"], "to": week["to"], "rows": week_rows, "summary": week["summary"],
+                 "required_hours_per_day": week["required_hours_per_day"]},
+        "right_now": profile["right_now"], "sprint": profile["sprint"], "last_30_days": profile["last_30_days"],
+        "top_features": profile["top_features"], "recent": profile["recent"],
+        "bugs": {"total": bugs["total"], "by_stage": bugs["by_stage"], "issues": bugs["issues"][:8]},
+        "projects": service.my_projects(me), "sprints": service.my_sprints(me),
+        "sprints_more": len(service.sprint_list()) > service.MY_SPRINTS,
+        # time over the last 30 days, the same calculation as the Time log (5 h per finished working day)
+        "time_30": {**(t30 := service.time_log(me, 30))["summary"], "from": t30["from"], "to": t30["to"],
+                    "required_hours_per_day": t30["required_hours_per_day"]},
+    }
+
+
+@app.get("/api/me/sprints")
+def my_older_sprints(request: Request, offset: int = Query(0, ge=0, le=200), me_account_id: str | None = None):
+    """More of "My sprint deliveries": the next 6 sprints, older than the first `offset`."""
+    _, me = chat_owner(request, me_account_id)
+    if me.account_id.startswith("email:"):
+        return {"sprints": [], "more": False}
+    rows = service.my_sprints(me, offset=offset)
+    return {"sprints": rows, "more": len(service.sprint_list()) > offset + service.MY_SPRINTS}
+
+
+class MyDrillIn(BaseModel):
+    kind: str = Field(max_length=40)
+    params: dict = Field(default_factory=dict)
+    me_account_id: str | None = None
+
+
+@app.post("/api/me/drilldown")
+def my_drilldown(body: MyDrillIn, request: Request):
+    """The tickets behind a number on "My dashboard" - always the signed-in person's own."""
+    _, me = chat_owner(request, body.me_account_id)
+    if me.account_id.startswith("email:"):
+        raise HTTPException(404, "No Jira account was found for your email.")
+    if any(isinstance(v, str) and len(v) > 200 for v in body.params.values()):
+        raise HTTPException(422, "parameter too long")
+    try:
+        return service.my_tickets(me, body.kind, **{k: v for k, v in body.params.items() if k in ("sprint", "outcome", "state", "feature", "project")})
+    except (LookupError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
 
 
 class TitleIn(BaseModel):
@@ -386,8 +586,9 @@ class DrillIn(BaseModel):
 
 
 @app.post("/api/drilldown")
-def drilldown(body: DrillIn):
-    """The tickets behind a clicked chart bar / segment / week."""
+def drilldown(body: DrillIn, request: Request):
+    """The tickets behind a clicked chart bar / segment / week (admin dashboard)."""
+    require_admin(request)
     if any(isinstance(v, str) and len(v) > 300 for v in body.params.values()):
         raise HTTPException(422, "parameter too long")
     try:
@@ -397,13 +598,15 @@ def drilldown(body: DrillIn):
 
 
 @app.get("/api/sprints")
-def sprints():
+def sprints(request: Request):
+    require_admin(request)
     return service.sprint_list()
 
 
 @app.get("/api/sprint-report")
-def sprint_report(sprint: str = Query("", max_length=120)):
+def sprint_report(request: Request, sprint: str = Query("", max_length=120)):
     """What a sprint delivered, what slipped, per-person stats, and the delivery trend. Cached 5 minutes."""
+    require_admin(request)
     try:
         report = service.sprint_report(sprint or None)
     except LookupError as e:
@@ -412,7 +615,8 @@ def sprint_report(sprint: str = Query("", max_length=120)):
 
 
 @app.get("/api/bug-reporters")
-def bug_reporters(days: int = days_param(), project: str | None = Query(None, max_length=120)):
+def bug_reporters(request: Request, days: int = days_param(), project: str | None = Query(None, max_length=120)):
+    require_admin(request)
     try:
         return service.bug_reporters(days, project or None)
     except LookupError as e:
@@ -425,8 +629,9 @@ def projects():
 
 
 @app.get("/api/bugs")
-def bugs(days: int = days_param(), project: str | None = Query(None, max_length=120)):
+def bugs(request: Request, days: int = days_param(), project: str | None = Query(None, max_length=120)):
     """Bug overview for one project (the Bugs tab's project filter). Cached 5 minutes."""
+    require_admin(request)
     try:
         return service.bug_overview(days, project or None)
     except LookupError as e:
@@ -474,12 +679,28 @@ def chat_owner(request: Request, me_account_id: str | None) -> tuple[str, Person
     me = service.me()
     if me_account_id and me_account_id != me.account_id:
         me = service.roster().by_id().get(me_account_id, me)
+    if auth.mode == "demo":                       # each browser keeps its own chats and notes
+        return f"demo:{request.state.demo_id}:{me.account_id}", me
     return f"acct:{me.account_id}", me
 
 
 def _chat_session(body: ChatIn, request: Request) -> tuple[str, Chat, Person]:
     """Rate limits, who is asking, and the conversation to continue (or start). Shared by both chat endpoints."""
     key = client_key(request)
+    if auth.mode == "demo":
+        # hard caps for the public demo: questions per browser (all tabs) and per network, tokens per browser and per day
+        if len(body.message) > auth.demo_max_question_chars:
+            raise HTTPException(400, f"In the demo, questions can be up to {auth.demo_max_question_chars} characters.")
+        info = demo_info(request)
+        if tokens.used("demo-global") >= auth.demo_tokens_per_day:
+            raise HTTPException(429, "The demo's AI budget for today is used up. The dashboards still work; "
+                                     "chat opens again tomorrow.")
+        if info["questions_left"] <= 0:
+            raise HTTPException(429, f"You've used today's {auth.demo_questions_per_browser} demo questions. The dashboards "
+                                     "and lists still work; chat opens again tomorrow.")
+        limiter.hit(f"demo-q:{key}", 10 ** 9, 86400)
+        limiter.hit(f"demo-q-ip:{client_ip(request)}", 10 ** 9, 86400)
+        body.history = body.history[-6:]                           # keep prompts small
     for window, limit, label in ((60, auth.chat_per_minute, "per minute"), (86400, auth.chat_per_day, "per day")):
         wait = limiter.hit(f"chat{window}:{key}", limit, window)
         if wait:
@@ -502,6 +723,7 @@ def _chat_session(body: ChatIn, request: Request) -> tuple[str, Chat, Person]:
         while len(sessions) > MAX_SESSIONS:                         # keep memory bounded
             sessions.pop(next(iter(sessions)))
     session.owner = owner
+    session.is_admin = is_admin(request)          # team-performance chat tools are for admins (agent.ADMIN_TOOLS)
     return sid, session, me
 
 
@@ -517,8 +739,9 @@ async def chat(body: ChatIn, request: Request):
     sid, session, me = _chat_session(body, request)
     started = time.perf_counter()
     result = await session.ask(body.message)
+    _spend_tokens(request, result.get("tokens", 0))
     _save(session, sid, body.message, result["answer"], result["tools"], started)
-    return {"session_id": sid, "answer": result["answer"], "tools": result["tools"], "as": me.name}
+    return {"session_id": sid, "answer": result["answer"], "tools": result["tools"], "as": me.name, "demo": demo_info(request)}
 
 
 @app.post("/api/chat/stream")
@@ -533,8 +756,10 @@ async def chat_stream(body: ChatIn, request: Request):
         try:
             async for ev in session.ask_stream(body.message):
                 if ev["type"] == "done":
+                    _spend_tokens(request, ev.pop("tokens", 0))
                     _save(session, sid, body.message, ev["answer"], ev.get("tools", []), started)
-                yield _sse(ev if ev["type"] != "done" else {**ev, "session_id": sid, "as": me.name})
+                    ev = {**ev, "session_id": sid, "as": me.name, "demo": demo_info(request)}
+                yield _sse(ev)
         except JiraError as e:
             yield _sse({"type": "error", "detail": f"Jira error: {e}"})
         except Exception:  # never leak details into the stream
@@ -585,6 +810,61 @@ def reset(body: dict):
 # After `make build` FastAPI serves it at "/", so production is one server.
 # During development use `make dev` instead: Vite on :5173 with hot reload, proxying /api here.
 DIST = PROJECT_ROOT / "frontend" / "dist"
+
+
+# ------------------------------------------------------------------ demo: a tiny ticket viewer for the made-up Jira
+DEMO_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title><style>
+:root{{--bg:#f6f6f3;--card:#fff;--text:#0b0b0b;--muted:#6b6a66;--line:rgba(11,11,11,.09);--accent:#2a78d6}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#0d0d0d;--card:#171716;--text:#f0efec;--muted:#a3a19a;--line:rgba(255,255,255,.1);--accent:#5a9cec}}}}
+body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}}
+main{{max-width:900px;margin:0 auto;padding:24px 16px}} a{{color:var(--accent)}}
+.note{{font-size:13px;color:var(--muted);margin-bottom:16px}} .card{{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:14px}}
+table{{width:100%;border-collapse:collapse;font-size:14px}} td,th{{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line);vertical-align:top}}
+th{{color:var(--muted);font-weight:600;font-size:12px}} .pill{{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line)}}
+code{{font-size:12px;word-break:break-all}}</style></head><body><main>
+<div class="note">Acme Labs demo Jira · a made-up company with invented data · <a href="/">back to Jira Pulse</a></div>{body}</main></body></html>"""
+
+
+def _demo_page(title: str, body: str) -> HTMLResponse:
+    return HTMLResponse(DEMO_PAGE.format(title=html.escape(title), body=body))
+
+
+if settings.demo:
+    @app.get("/demo-jira/browse/{key}", response_class=HTMLResponse)
+    def demo_ticket(key: str):
+        issue = service.jira.world.issues.get(key.upper())
+        if not issue:
+            return _demo_page("Not found", "<div class='card'>No such ticket in the demo.</div>")
+        users = service.jira.world.users
+        name = lambda a: html.escape(users[a].name) if a in users else "Unassigned"
+        e = html.escape
+        hist = "".join(
+            f"<tr><td>{h['created']:%d %b %H:%M}</td><td>{name(h['author'])}</td><td>"
+            + "<br>".join(f"{e(it['field'])}: {e(str(it.get('fromString') or '—'))} → {e(str(it.get('toString') or '—'))}" for it in h["items"])
+            + "</td></tr>" for h in reversed(issue.history[-30:]))
+        logs = "".join(f"<tr><td>{w['started']:%d %b %H:%M}</td><td>{name(w['author'])}</td><td>{w['seconds'] / 3600:.2f}h</td>"
+                       f"<td>{e(w['comment'] or '—')}</td></tr>" for w in reversed(issue.worklogs[-30:]))
+        body = (f"<div class='card'><div class='note'>{e(issue.key)} · {e(issue.type)} · {e(issue.priority)}</div>"
+                f"<h2 style='margin:0 0 8px'>{e(issue.summary)}</h2>"
+                f"<span class='pill'>{e(issue.status)}</span> &nbsp; Assignee: <b>{name(issue.assignee)}</b> · Reporter: {name(issue.reporter)}"
+                f"<p>{e(issue.description)}</p></div>"
+                f"<div class='card'><b>History</b><table><tr><th>When</th><th>Who</th><th>Change</th></tr>{hist or '<tr><td>—</td></tr>'}</table></div>"
+                f"<div class='card'><b>Time logged</b><table><tr><th>Started</th><th>Who</th><th>Time</th><th>Note</th></tr>{logs or '<tr><td>—</td></tr>'}</table></div>")
+        return _demo_page(f"{issue.key} · Acme Labs demo", body)
+
+    @app.get("/demo-jira/issues/", response_class=HTMLResponse)
+    def demo_issue_list(jql: str = Query("", max_length=4000)):
+        try:
+            found = service.jira.search(jql, ["summary", "status", "assignee", "issuetype"], limit=300)
+        except JiraError as err:
+            return _demo_page("Search error", f"<div class='card'>{html.escape(str(err))}</div>")
+        e = html.escape
+        rows = "".join(f"<tr><td><a href='/demo-jira/browse/{e(i['key'])}'>{e(i['key'])}</a></td><td>{e(i['fields']['summary'])}</td>"
+                       f"<td>{e(i['fields']['status']['name'])}</td><td>{e((i['fields']['assignee'] or {}).get('displayName', '—'))}</td></tr>"
+                       for i in found)
+        return _demo_page("Search · Acme Labs demo", f"<div class='card'><div class='note'>JQL: <code>{e(jql) or '(all)'}</code> · "
+                          f"{len(found)} tickets</div><table><tr><th>Key</th><th>Summary</th><th>Status</th><th>Assignee</th></tr>{rows}</table></div>")
 
 
 class AppFiles(StaticFiles):

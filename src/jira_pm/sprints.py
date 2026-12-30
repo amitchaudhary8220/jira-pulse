@@ -30,10 +30,13 @@ from .jira_client import is_human, jql_quote, parse_time
 DEV_COMPLETE = {"In QA", "Deployed on Staging", "Ready to deploy"}
 BACK_FROM = {"Released", "Done", "Ready to deploy", "Deployed on Staging", "In QA"}
 BACK_TO = {"To Do", "In Progress", "Reopened", "Issue Reported"}
-NOT_A_BUG = {"invalid", "duplicate", "won't do", "won't fix", "cannot reproduce", "rejected", "cancelled", "not a bug"}
-OUTCOMES = ["released", "done_after", "dev_complete", "in_progress", "not_started"]
+NOT_A_BUG = {"invalid", "duplicate", "won't do", "won't fix", "cannot reproduce", "rejected", "cancelled", "not a bug", "declined"}
+# "dropped" = closed as Invalid / Declined / Won't Do / Duplicate...: not delivered, but not a miss either, so it is left
+# out of Delivered % (delivered % = released / (tickets - dropped))
+OUTCOMES = ["released", "done_after", "dev_complete", "in_progress", "not_started", "dropped"]
 OUTCOME_LABELS = {"released": "Released", "done_after": "Finished after the sprint", "dev_complete": "Dev done, not released",
-                  "in_progress": "Still in progress", "not_started": "Not started"}
+                  "in_progress": "Still in progress", "not_started": "Not started",
+                  "dropped": "Dropped (closed as Invalid, Declined, Won't do...)"}
 
 
 def _iso(ts: str | None) -> datetime | None:
@@ -68,6 +71,8 @@ def classify(f: dict, ended: bool, cutoff: datetime, active_statuses: set[str]) 
     """The outcome of one sprint ticket. Used by the report AND the trend, so their numbers always agree."""
     status = f["status"]["name"]
     if f["status"]["statusCategory"]["key"] == "done":
+        if _is_invalid(f):                       # closed without doing it (Invalid, Declined, Won't do, Duplicate...)
+            return "dropped"
         resolved = parse_time(f.get("resolutiondate"))
         return "released" if (not ended or (resolved and resolved <= cutoff)) else "done_after"
     if status in DEV_COMPLETE:
@@ -75,6 +80,21 @@ def classify(f: dict, ended: bool, cutoff: datetime, active_statuses: set[str]) 
     if status in active_statuses:
         return "in_progress"
     return "not_started"
+
+
+def delivered_pct(released: int, total: int, dropped: int) -> int | None:
+    """Delivered % = released / tickets that were really meant to ship (dropped tickets are left out)."""
+    base = total - dropped
+    return round(100 * released / base) if base > 0 else None
+
+
+def closed_before(f: dict, start: datetime) -> bool:
+    """Was this ticket already closed (Done category) before the sprint began? Boards carry closed tickets into every
+    new sprint, so without this check old finished work counts as "delivered" again in each later sprint."""
+    if f["status"]["statusCategory"]["key"] != "done":
+        return False
+    resolved = parse_time(f.get("resolutiondate"))
+    return bool(resolved and resolved < start)
 
 
 def _is_invalid(f: dict) -> bool:
@@ -173,12 +193,13 @@ class SprintMixin:
         issues = self.jira.search(
             f"sprint in ({ids}) AND issuetype != Epic",
             ["summary", "status", "issuetype", "assignee", "priority", "resolutiondate", "created", "components",
-             "project", "parent"] + ([sf] if sf else []), expand="changelog")
+             "project", "parent", "resolution"] + ([sf] if sf else []), expand="changelog")
+        issues = [i for i in issues if not closed_before(i["fields"], start)]   # finished before this sprint began
 
         rows = []
         # delivered = top-level work items (Story/Task/Bug/...). Sub-tasks are counted separately: one feature can be
         # split into 20 sub-tasks, so counting them equally would reward splitting, not delivering.
-        dev = defaultdict(lambda: {"issues": 0, "delivered": 0, "subtasks_done": 0, "not_delivered": 0, "reopened": 0,
+        dev = defaultdict(lambda: {"issues": 0, "delivered": 0, "subtasks_done": 0, "not_delivered": 0, "dropped": 0, "reopened": 0,
                                    "delivered_types": Counter(), "hours": 0.0, "bugs_in_their_work": 0})
         by_project: dict[str, Counter] = defaultdict(Counter)
         totals = Counter()
@@ -189,7 +210,7 @@ class SprintMixin:
 
             later = [s for s in (f.get(sf) or []) if sprint_key(s.get("name") or "") != this_key
                      and (s.get("startDate") or "") > (sp["start"] or "")]
-            carried = outcome != "released" and bool(later)
+            carried = outcome not in ("released", "dropped") and bool(later)
 
             histories = (i.get("changelog") or {}).get("histories", [])
             total_h = (i.get("changelog") or {}).get("total", 0)
@@ -222,11 +243,14 @@ class SprintMixin:
                 d = dev[a["displayName"]]
                 d["issues"] += 1
                 d["reopened"] += reopened
-                if outcome == "released" and f["issuetype"].get("subtask"):
-                    d["subtasks_done"] += 1
+                # delivered and not_delivered count MAIN tickets only (same base); sub-tasks are their own number
+                if f["issuetype"].get("subtask"):
+                    d["subtasks_done"] += outcome == "released"
                 elif outcome == "released":
                     d["delivered"] += 1
                     d["delivered_types"][f["issuetype"]["name"]] += 1
+                elif outcome == "dropped":
+                    d["dropped"] += 1
                 else:
                     d["not_delivered"] += 1
             rows.append({**self.slim(i), "outcome": outcome, "project": project, "carried_over": carried,
@@ -262,11 +286,11 @@ class SprintMixin:
             "totals": {
                 "in_sprint": in_sprint,
                 **{o: totals[o] for o in OUTCOMES},
-                "not_delivered": in_sprint - released,
+                "not_delivered": in_sprint - released - totals["dropped"],
                 "carried_over": totals["carried_over"],
                 "added_mid_sprint": totals["added_mid_sprint"],
                 "reopened": reopened_total,
-                "delivered_pct": round(100 * released / in_sprint) if in_sprint else None,
+                "delivered_pct": delivered_pct(released, in_sprint, totals["dropped"]),
             },
             "by_project": sorted(({"project": p, **{o: c[o] for o in OUTCOMES}, "total": sum(c.values())}
                                   for p, c in by_project.items()), key=lambda r: -r["total"]),
@@ -277,6 +301,7 @@ class SprintMixin:
             # sprint-level notes (shown on the Sprints tab) vs notes about the per-person numbers (used by the chat)
             "notes": [
                 "Delivered = Released/Done by the sprint's end date. 'Dev done, not released' still counts as not delivered.",
+                "Dropped = closed as Invalid, Declined, Won't do or Duplicate: not counted as delivered, and left out of Delivered %.",
                 "Story points aren't used in this Jira, so delivery is counted in tickets, not size.",
                 "For a closed sprint, undelivered tickets show where they are NOW, which may be further along than at sprint end.",
             ],
@@ -376,12 +401,14 @@ class SprintMixin:
             active_statuses = set(self.settings.active_statuses)
             out = []
             for sp in self.sprint_list()[:last]:
-                _, _, ended, cutoff = sprint_window(sp)
+                start, _, ended, cutoff = sprint_window(sp)
                 ids = ", ".join(str(i) for i in sp["ids"])
-                issues = self.jira.search(f"sprint in ({ids}) AND issuetype != Epic", ["status", "resolutiondate"])
-                delivered = sum(classify(i["fields"], ended, cutoff, active_statuses) == "released" for i in issues)
-                out.append({"name": sp["name"], "state": sp["state"], "total": len(issues), "delivered": delivered,
-                            "delivered_pct": round(100 * delivered / len(issues)) if issues else None})
+                issues = self.jira.search(f"sprint in ({ids}) AND issuetype != Epic", ["status", "resolutiondate", "resolution"])
+                issues = [i for i in issues if not closed_before(i["fields"], start)]
+                c = Counter(classify(i["fields"], ended, cutoff, active_statuses) for i in issues)
+                total = len(issues) - c["dropped"]              # what was really meant to ship
+                out.append({"name": sp["name"], "state": sp["state"], "total": total, "delivered": c["released"],
+                            "dropped": c["dropped"], "delivered_pct": delivered_pct(c["released"], len(issues), c["dropped"])})
             return list(reversed(out))               # oldest -> newest, for a left-to-right chart
         return self._cached(f"sprint_trend:{last}", load, seconds=900)
 
@@ -399,9 +426,14 @@ class SprintMixin:
         """Drill-down: the tickets behind one number of a sprint report."""
         sp = self.resolve_sprint(sprint)
         self.sprint_report(sp["name"])                      # builds and caches the classified rows
-        rows = self._cache[f"sprint_rows:{sp['name']}"][1]
+        hit = self._cache.get(f"sprint_rows:{sp['name']}")
+        if hit is None:                                     # dropped from the bounded cache meanwhile: build it again
+            self._cache.pop(f"sprint_report:{sp['name']}", None)
+            self.sprint_report(sp["name"])
+            hit = self._cache[f"sprint_rows:{sp['name']}"]
+        rows = hit[1]
         if outcome == "not_delivered":
-            rows = [r for r in rows if r["outcome"] != "released"]
+            rows = [r for r in rows if r["outcome"] not in ("released", "dropped")]
         elif outcome:
             rows = [r for r in rows if r["outcome"] == outcome]
         if project:

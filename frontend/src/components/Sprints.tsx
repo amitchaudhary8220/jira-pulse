@@ -66,9 +66,10 @@ export function Sprints({ ask, drill }: { ask: (q: string) => void; drill: (r: D
       ) : (
         <div className={`sprint-grid ${loading ? 'is-loading' : ''}`}>
           <div className="kpis">
-            <Kpi label="Delivered" value={t.delivered_pct ?? '–'} unit="%" foot={<>{t.released} of {t.in_sprint} tickets released</>}
+            <Kpi label="Delivered" value={t.delivered_pct ?? '–'} unit="%"
+              foot={<>{t.released} of {t.in_sprint - (t.dropped ?? 0)} tickets released{t.dropped ? ` · ${t.dropped} dropped (Invalid / Declined)` : ''}</>}
               onClick={() => open({ outcome: 'released' })}>
-              <Meter value={t.released} max={t.in_sprint} label="Delivered" />
+              <Meter value={t.released} max={t.in_sprint - (t.dropped ?? 0)} label="Delivered" />
             </Kpi>
             <Kpi label="Not delivered" value={t.not_delivered}
               foot={<>{t.dev_complete} dev done · {t.in_progress} in progress · {t.not_started} not started</>}
@@ -82,8 +83,8 @@ export function Sprints({ ask, drill }: { ask: (q: string) => void; drill: (r: D
           <div className="grid">
             <Card className="span-2" title="Where the sprint's work ended up" subtitle="By project · click a segment to see its tickets"
               onAsk={() => ask(`What failed to get delivered in ${name} and why? Which projects slipped most?`)}
-              table={{ columns: ['Project', 'Released', 'Dev done', 'In progress', 'After sprint', 'Not started', 'Total'],
-                rows: report.by_project.map((p) => [p.project, p.released, p.dev_complete, p.in_progress, p.done_after, p.not_started, p.total]) }}>
+              table={{ columns: ['Project', 'Released', 'Dev done', 'In progress', 'After sprint', 'Not started', 'Dropped', 'Total'],
+                rows: report.by_project.map((p) => [p.project, p.released, p.dev_complete, p.in_progress, p.done_after, p.not_started, p.dropped ?? 0, p.total]) }}>
               <StackedBars rows={report.by_project.slice(0, 10).map((p) => ({ label: p.project, ...p }))}
                 series={OUTCOME_SERIES.map((s) => ({ ...s }))}
                 onSelect={(project, key) => open({ project, outcome: key })} />

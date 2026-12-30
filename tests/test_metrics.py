@@ -682,3 +682,424 @@ def test_time_log_counts_the_real_working_days_and_not_today_until_it_is_judged(
             assert r["summary"]["required_hours"] == 5 * (weekdays - in_progress)
     assert {sum((date(2026, 11, 16) + timedelta(days=o) - timedelta(days=n)).weekday() < 5 for n in range(30))
             for o in range(7)} == {20, 21, 22}                      # 30 days hold 20, 21 or 22 working days
+
+
+def test_time_logged_periods_and_per_ticket_totals():
+    from datetime import date, timedelta, timezone
+    from unittest import mock
+    import jira_pm.metrics as m
+    today = date(2026, 11, 18)                                        # a Wednesday
+    class FakeDT(m.datetime):
+        @classmethod
+        def now(cls, tz=None): return m.datetime(2026, 11, 18, 12, tzinfo=tz)
+    svc = service(FakeJira({}), PEOPLE); svc._cache["jira_tz"] = (9e18, timezone.utc)
+    got = {}
+    def fake_log(person, days=14, start=None, end=None):
+        got["range"] = (start, end)
+        d1, d2 = start.isoformat(), (start + timedelta(days=1)).isoformat()
+        t = lambda k, hrs: {"key": k, "summary": k, "status": "In Progress", "url": "u", "hours": hrs, "notes": []}
+        return {"from": d1, "to": end.isoformat(), "summary": {"logged_hours": 7.5, "required_hours": 10, "days_met": 1, "days_short": 1},
+                "rows": [{"date": d1, "weekday": "Mon", "weekend": False, "logged_hours": 5.5, "required_hours": 5, "status": "met",
+                          "tickets": [t("FB-1", 3.5), t("FB-2", 2)]},
+                         {"date": d2, "weekday": "Tue", "weekend": False, "logged_hours": 2, "required_hours": 5, "status": "short",
+                          "tickets": [t("FB-1", 2)]}]}
+    svc.time_log = fake_log
+    with mock.patch.object(m, "datetime", FakeDT):
+        r = svc.time_logged("Alice Dev", "last_week")
+        assert got["range"] == (date(2026, 11, 9), date(2026, 11, 15))          # previous Monday..Sunday
+        assert [(t["key"], t["hours"]) for t in r["tickets"]] == [("FB-1", 5.5), ("FB-2", 2.0)]
+        assert r["total_hours"] == 7.5 and r["days_short"] == 1 and "worklogAuthor" in r["jql"]
+        svc.time_logged("Alice Dev", "this_week"); assert got["range"] == (date(2026, 11, 16), today)
+        svc.time_logged("Alice Dev", "last_month"); assert got["range"] == (date(2026, 10, 1), date(2026, 10, 31))
+
+
+def test_time_logged_about_someone_else_is_admin_only():
+    import asyncio, json as _json
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, _run
+    ctx = lambda admin: SimpleNamespace(context=AppContext(service=None, me=None, is_admin=admin))
+    other = _json.loads(asyncio.run(_run(ctx(False), "time_logged", lambda **k: {"ok": 1}, who="Vikas", period="last_week")))
+    assert "only admins" in other["error"]
+    assert _json.loads(asyncio.run(_run(ctx(False), "time_logged", lambda **k: {"ok": 1}, who="me", period="last_week"))) == {"ok": 1}
+    assert _json.loads(asyncio.run(_run(ctx(True), "time_logged", lambda **k: {"ok": 1}, who="Vikas", period="last_week"))) == {"ok": 1}
+
+
+def test_bugs_in_my_projects_per_project():
+    bug = lambda key, proj, status, prio="Medium": issue(key, status, ALICE, "Bug", fields={"project": {"key": proj, "name": proj},
+                                                                                          "priority": {"name": prio}})
+    fake = FakeJira({"issuetype = Bug AND project in": []})
+    svc = service(fake, PEOPLE)
+    svc.my_projects = lambda person, days=90: [{"key": "FB", "name": "Form Builder", "tickets": 5, "assigned_open": 1},
+                                               {"key": "EM", "name": "Event Module", "tickets": 2, "assigned_open": 0}]
+    def search(jql, fields, expand=None, limit=None, page_size=100):
+        fake.queries.append(jql)
+        if "created >=" in jql:
+            return [bug("FB-1", "FB", "To Do"), bug("FB-2", "FB", "Released"), bug("EM-1", "EM", "Ready to deploy")]
+        return [bug("FB-1", "FB", "To Do", "High"), bug("FB-9", "FB", "In Progress"), bug("EM-3", "EM", "To Do", "Highest")]
+    fake.search = search
+    r = svc.my_project_bugs("Alice Dev", 30)
+    by = {x["project"]: x for x in r["projects"]}
+    assert all('project in ("FB", "EM")' in q for q in fake.queries)                # only my projects, one query each
+    assert (by["FB"]["reported"], by["FB"]["reported_open"], by["FB"]["fixed"], by["FB"]["open_now"]) == (2, 1, 1, 2)
+    assert (by["EM"]["fixed_not_released"], by["EM"]["open_now"], by["EM"]["high_priority_open"]) == (1, 1, 1)
+    assert r["totals"]["open_now"] == 3 and r["totals"]["high_priority_open"] == 2 and "statusCategory != Done" in r["jql"]
+
+
+def test_my_sprints_count_tickets_held_an_hour_or_logged_on_including_hand_overs():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    sstart, send = now - timedelta(days=14), now - timedelta(days=1)
+    iso = lambda d: d.strftime("%Y-%m-%dT%H:%M:%S.000+0000")
+    def hand(frm, to, when):                                  # one assignee change in the changelog
+        return {"created": iso(when), "items": [{"field": "assignee", "from": frm, "to": to}]}
+    def tk(key, status, now_with, changes, resolved=None):
+        i = issue(key, status, now_with, fields={"created": iso(sstart - timedelta(days=3)), **({"resolutiondate": iso(resolved)} if resolved else {})})
+        i["changelog"] = {"total": len(changes), "histories": changes}
+        return i
+    worked = tk("FB-1", "Released", BOB, [hand("a", "b", sstart + timedelta(days=3))], resolved=send - timedelta(days=1))  # 3+ days, handed to QA
+    triage = tk("FB-2", "To Do", BOB, [hand("b", "a", sstart + timedelta(hours=2)), hand("a", "b", sstart + timedelta(hours=2, minutes=20))])  # 20 min
+    logged = tk("FB-3", "In QA", BOB, [])                                         # never mine, but I logged time on it
+    logged["fields"]["worklog"] = {"total": 1, "worklogs": [{"author": ALICE, "started": iso(sstart + timedelta(days=2)), "timeSpentSeconds": 3600}]}
+    early = tk("FB-5", "In QA", BOB, [])                                          # logged only BEFORE the sprint started
+    early["fields"]["worklog"] = {"total": 1, "worklogs": [{"author": ALICE, "started": iso(sstart - timedelta(hours=3)), "timeSpentSeconds": 900}]}
+    mine_now = tk("FB-4", "In Progress", ALICE, [])                               # mine the whole sprint
+    fake = FakeJira({})
+    def search(jql, fields, expand=None, limit=None, page_size=100):
+        fake.queries.append(jql)
+        return [worked, triage, logged, mine_now, early]
+    fake.search = search
+    svc = service(fake, PEOPLE)
+    svc._cache["sprint_list"] = (9e18, [{"name": "Sprint 9", "ids": [7], "state": "closed", "start": sstart.isoformat(), "end": send.isoformat()}])
+    alice = Person("a", "Alice Dev")
+    r = svc.my_sprints(alice)[0]
+    assert 'assignee WAS "a" DURING' in fake.queries[0] and 'worklogAuthor = "a"' in fake.queries[0]
+    assert (r["assigned"], r["handed_over"], r["released"]) == (3, 2, 1)   # FB-2 (20-min triage) + FB-5 (logged before start) left out
+    keys = lambda outcome: sorted(x["key"] for x in svc.my_tickets(alice, "me_sprint", sprint="Sprint 9", outcome=outcome)["issues"])
+    assert keys("") == ["FB-1", "FB-3", "FB-4"] and keys("handed_over") == ["FB-1", "FB-3"]
+    assert 70 < svc.assigned_during(worked, "a", sstart, send).total_seconds() / 3600 < 74   # held from sprint start for ~3 days
+
+
+def test_personal_sprint_delivery_and_projects_tools_follow_the_dashboard_rules():
+    import asyncio, json as _json
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, _run, ADMIN_TOOLS
+    svc = service(FakeJira({}), PEOPLE)
+    svc.resolve_sprint = lambda text=None: {"name": "Sprint 9", "ids": [7], "state": "closed", "start": ts(14), "end": ts(1)}
+    mine = lambda key, status, handed: {**issue(key, status, BOB if handed else ALICE, fields={"resolutiondate": ts(2)}),
+                                        "_mine": {"handed_over": handed, "logged": False, "assigned_hours": 30}}
+    svc._my_sprint_issues = lambda sp, person: [mine("FB-1", "Released", True), mine("FB-2", "In QA", True), mine("FB-3", "To Do", False)]
+    r = svc.my_sprint_delivery("Alice Dev", "last")
+    assert (r["tickets"], r["delivered"], r["handed_over"], r["delivered_pct"]) == (3, 1, 2, 33)
+    svc.my_projects = lambda person, days=90: [{"key": "FB", "name": "Form Builder", "tickets": 4, "assigned_open": 1}]
+    assert svc.projects_of("Alice Dev")["projects"][0]["key"] == "FB"
+    assert "my_projects" not in ADMIN_TOOLS                                              # everyone may ask
+    ctx = SimpleNamespace(context=AppContext(service=None, me=None, is_admin=False))
+    other = _json.loads(asyncio.run(_run(ctx, "my_sprint_delivery", lambda **k: {"ok": 1}, who="Ravi", sprint="last")))
+    assert "only admins" in other["error"]                                               # someone else's delivery: admins only
+    assert _json.loads(asyncio.run(_run(ctx, "my_sprint_delivery", lambda **k: {"ok": 1}, who="me", sprint="last"))) == {"ok": 1}
+
+
+def test_own_logged_time_answers_link_to_your_time_log_but_not_for_others():
+    svc = service(FakeJira({}), PEOPLE)
+    svc.time_log = lambda person, days=14, start=None, end=None: {"from": str(start), "to": str(end), "rows": [],
+        "summary": {"logged_hours": 0, "required_hours": 0, "days_met": 0, "days_short": 0}}
+    alice = Person("a", "Alice Dev")
+    assert svc.time_logged("me", "last_week", me=alice)["app_link"]["href"] == "/#timelog"
+    assert "app_link" not in svc.time_logged("Bob Dev", "last_week", me=alice)          # someone else's: no Time log link
+
+
+def test_asking_about_yourself_by_name_counts_as_yourself():
+    import asyncio, json as _json
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, _run
+    svc = service(FakeJira({}), PEOPLE)
+    alice = Person("a", "Alice Dev")
+    ctx = SimpleNamespace(context=AppContext(service=svc, me=alice, is_admin=False))
+    ok = _json.loads(asyncio.run(_run(ctx, "my_sprint_delivery", lambda **k: {"ok": 1}, who="alice dev", sprint="last")))
+    assert ok == {"ok": 1}                                                    # her own name = herself: allowed
+    other = _json.loads(asyncio.run(_run(ctx, "my_sprint_delivery", lambda **k: {"ok": 1}, who="Bob Dev", sprint="last")))
+    assert "only admins" in other["error"]                                    # someone else: still admin-only
+
+
+def test_closed_before_sprint_start_does_not_count_in_that_sprint():
+    """Boards carry closed tickets into every new sprint; a ticket closed before the sprint began isn't its delivery."""
+    from datetime import datetime, timezone
+    from jira_pm.sprints import closed_before
+    start = datetime(2026, 11, 12, 4, 0, tzinfo=timezone.utc)
+    def f(cat, resolved):
+        return {"status": {"name": "x", "statusCategory": {"key": cat}}, "resolutiondate": resolved}
+    assert closed_before(f("done", "2026-09-29T10:00:00.000+0530"), start)          # FB-582: Invalid on 29 Sep
+    assert not closed_before(f("done", "2026-11-13T10:00:00.000+0530"), start)      # closed inside the sprint
+    assert not closed_before(f("indeterminate", "2026-09-29T10:00:00.000+0530"), start)  # reopened, still open
+    assert not closed_before(f("done", None), start)                                # no date: keep it
+
+
+def test_my_sprints_offset_pages_to_older_sprints():
+    """"Show older sprints": offset skips the newest N, and each page is cached separately."""
+    from jira_pm.metrics import PMService
+    svc = PMService.__new__(PMService)
+    svc.settings = type("S", (), {"active_statuses": []})()
+    svc._cache = {}
+    names = [f"S{n}" for n in range(14, 0, -1)]                       # newest first
+    svc.sprint_list = lambda: [{"name": n, "state": "closed", "start": None, "end": None, "ids": [1]} for n in names]
+    svc._my_sprint_issues = lambda sp, person: []
+    svc._cached = lambda key, fn, seconds=0: svc._cache.setdefault(key, fn())
+    me = type("P", (), {"account_id": "a1"})()
+    assert [r["sprint"] for r in svc.my_sprints(me)] == names[:6]
+    assert [r["sprint"] for r in svc.my_sprints(me, offset=6)] == names[6:12]
+    assert [r["sprint"] for r in svc.my_sprints(me, offset=12)] == names[12:]
+
+
+def test_tickets_closed_as_invalid_or_declined_are_dropped_not_delivered():
+    """Invalid / Declined / Won't do are 'dropped': not delivered, and left out of Delivered %."""
+    from datetime import datetime, timezone
+    from jira_pm.sprints import classify, delivered_pct
+    cutoff = datetime(2026, 11, 26, tzinfo=timezone.utc)
+    def f(status, resolution, cat="done"):
+        return {"status": {"name": status, "statusCategory": {"key": cat}}, "resolution": {"name": resolution} if resolution else None,
+                "resolutiondate": "2026-11-13T10:00:00.000+0530"}
+    assert classify(f("Invalid", "Declined"), True, cutoff, set()) == "dropped"         # FB-582
+    assert classify(f("Done", "Declined"), True, cutoff, set()) == "dropped"            # resolution alone is enough
+    assert classify(f("Done", "Won't Do"), True, cutoff, set()) == "dropped"
+    assert classify(f("Released", "Done"), True, cutoff, set()) == "released"
+    assert classify(f("Released", None), True, cutoff, set()) == "released"
+    assert delivered_pct(3, 10, 2) == 38                                                 # 3 of the 8 meant to ship
+    assert delivered_pct(0, 2, 2) is None                                                # everything dropped: no %
+
+
+# ------------------------------------------------------------------ custom date ranges + one person's activity
+def test_date_ranges_for_questions_like_30_days_before_5_november():
+    from datetime import date, timezone
+    from unittest import mock
+    import jira_pm.metrics as m
+    class FakeDT(m.datetime):
+        @classmethod
+        def now(cls, tz=None): return m.datetime(2026, 11, 17, 12, tzinfo=tz)
+    svc = service(FakeJira({}), PEOPLE); svc._cache["jira_tz"] = (9e18, timezone.utc)
+    with mock.patch.object(m, "datetime", FakeDT):
+        assert svc.date_range(end_date="2026-11-04", days=30) == (date(2026, 10, 6), date(2026, 11, 4))
+        assert svc.date_range(end_date="11-04", days=30) == (date(2026, 10, 6), date(2026, 11, 4))      # no year: latest
+        assert svc.date_range(start_date="12-20", end_date="01-05") == (date(2025, 12, 20), date(2026, 1, 5))
+        assert svc.date_range(end_date="11-19", days=15) == (date(2026, 11, 5), date(2026, 11, 17))   # not 2025
+        # the model also sent its own (wrong) start: end + days decide
+        assert svc.date_range(start_date="\n2026-10-07", end_date="2026-11-04", days=30) == (date(2026, 10, 6), date(2026, 11, 4))
+        assert svc.date_range(start_date="2026-10-01", end_date="2026-10-15") == (date(2026, 10, 1), date(2026, 10, 15))
+        assert svc.date_range(days=7) == (date(2026, 11, 11), date(2026, 11, 17))
+        assert svc.date_range(start_date="2026-11-10") == (date(2026, 11, 10), date(2026, 11, 17))
+        assert svc.date_range("last_week") == (date(2026, 11, 9), date(2026, 11, 15))   # named periods still work
+        with pytest.raises(ValueError, match="at most"):
+            svc.date_range(start_date="2026-01-01", end_date="2026-11-01")
+        with pytest.raises(ValueError, match="like 11-04"):
+            svc.date_range(end_date="5 Nov")
+        with pytest.raises(ValueError, match="empty"):
+            svc.date_range(start_date="2026-12-01")                                         # in the future
+
+
+def test_time_logged_with_dates_reads_exactly_that_range():
+    from datetime import date, timezone
+    from unittest import mock
+    import jira_pm.metrics as m
+    class FakeDT(m.datetime):
+        @classmethod
+        def now(cls, tz=None): return m.datetime(2026, 11, 17, 12, tzinfo=tz)
+    svc = service(FakeJira({}), PEOPLE); svc._cache["jira_tz"] = (9e18, timezone.utc)
+    got = {}
+    def fake_log(person, days=14, start=None, end=None):
+        got["range"] = (start, end)
+        return {"from": start.isoformat(), "to": end.isoformat(), "rows": [],
+                "summary": {"logged_hours": 0, "required_hours": 0, "days_met": 0, "days_short": 0}}
+    svc.time_log = fake_log
+    with mock.patch.object(m, "datetime", FakeDT):
+        r = svc.time_logged("Alice Dev", end_date="2026-11-04", days=30)
+    assert got["range"] == (date(2026, 10, 6), date(2026, 11, 4)) and r["period"] == "custom"
+
+
+def test_person_activity_lists_what_one_person_did_per_ticket():
+    from datetime import timezone
+    recent, old = ts(2), ts(60)
+    status = lambda who, when, a, b: {"author": who, "created": when, "items": [{"field": "status", "fromString": a, "toString": b}]}
+    issues = [
+        issue("FB-1", "In Review", ALICE, fields={"creator": BOB, "created": old,
+              "comment": {"total": 2, "comments": [{"author": ALICE, "created": recent}, {"author": BOB, "created": recent}]},
+              "worklog": {"total": 2, "worklogs": [{"author": ALICE, "started": recent, "timeSpentSeconds": 5400},
+                                                   {"author": BOB, "started": recent, "timeSpentSeconds": 7200}]}},
+              changelog={"total": 3, "histories": [
+                  status(ALICE, recent, "In Progress", "In Review"),
+                  status(ALICE, old, "To Do", "In Progress"),                         # before the range: not counted
+                  {"author": ALICE, "created": recent, "items": [{"field": "assignee"}]}]}),
+        issue("FB-2", "To Do", None, fields={"creator": ALICE, "created": recent}),     # Alice created it
+        issue("FB-3", "In QA", CARA, changelog={"total": 1, "histories": [status(CARA, recent, "In Review", "In QA")]}),
+    ]
+    svc = service(FakeJira({"issuekey in updatedBy(": issues}), PEOPLE)
+    svc._cache["jira_tz"] = (9e18, timezone.utc)
+    r = svc.person_activity("Alice Dev", 30)
+    s = r["summary"]
+    assert s == {"tickets_touched": 2, "created": 1, "status_changes": 1, "moved_to": {"In Review": 1},
+                 "other_edits": 1, "comments": 1, "hours_logged": 1.5}
+    fb1 = next(t for t in r["tickets"] if t["key"] == "FB-1")
+    assert [(m["from"], m["to"]) for m in fb1["moves"]] == [("In Progress", "In Review")] and fb1["hours"] == 1.5
+    assert "FB-3" not in {t["key"] for t in r["tickets"]}                              # only Cara worked on it
+    assert r["person"] == "Alice Dev" and "updatedBy" in r["jql"]
+
+
+def test_person_activity_about_someone_else_is_admin_only():
+    import asyncio, json as _json
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, _run
+    ctx = lambda admin: SimpleNamespace(context=AppContext(service=None, me=None, is_admin=admin))
+    assert "only admins" in _json.loads(asyncio.run(_run(ctx(False), "person_activity", lambda **k: {}, who="Atin")))["error"]
+    assert _json.loads(asyncio.run(_run(ctx(False), "person_activity", lambda **k: {"ok": 1}, who="me"))) == {"ok": 1}
+
+
+def test_hours_in_an_answer_need_a_worklog_tool_this_turn():
+    from types import SimpleNamespace
+    from agents.items import ToolCallItem
+    from jira_pm.agent import _guessed_hours
+
+    class Call(ToolCallItem):
+        def __init__(self, name):
+            object.__setattr__(self, "raw_item", SimpleNamespace(name=name))
+
+    said = lambda text, *tools: SimpleNamespace(new_items=[Call(t) for t in tools], final_output=text)
+    assert _guessed_hours(said("Shubhank shows roughly ~100-120 hours logged across 28 tickets", "search_jira"))
+    assert not _guessed_hours(said("Shubhank logged 112.5 h between 6 Oct and 4 Nov", "time_logged"))
+    assert not _guessed_hours(said("Form Builder has 7 open bugs", "bugs_in_feature"))
+
+
+def test_follow_ups_reuse_the_previous_person_and_dates():
+    import json as _json
+    from agents.items import ToolCallOutputItem
+    from jira_pm.agent import _follow_up_hint, _last_scope
+
+    class Out(ToolCallOutputItem):
+        def __init__(self, output):
+            object.__setattr__(self, "output", output)
+
+    items = [Out(_json.dumps({"person": "Shubhank Thakur", "from": "2026-10-06", "to": "2026-11-04", "total_hours": 29.75})),
+             Out(_json.dumps({"total": 3}))]
+    scope = _last_scope(items)
+    assert scope == {"person": "Shubhank Thakur", "from": "2026-10-06", "to": "2026-11-04"}
+    hint = _follow_up_hint(scope)
+    assert 'start_date="2026-10-06"' in hint and 'end_date="2026-11-04"' in hint and _follow_up_hint(None) == ""
+
+
+def test_team_hours_rank_everyone_with_exact_totals():
+    from datetime import timezone
+    wl = lambda who, secs, days_ago=2: {"author": who, "started": ts(days_ago), "timeSpentSeconds": secs}
+    issues = [issue("FB-1", fields={"worklog": {"total": 3, "worklogs": [wl(ALICE, 3600), wl(BOB, 1800), wl(BOT, 9999)]}}),
+              issue("FB-2", fields={"worklog": {"total": 2, "worklogs": [wl(ALICE, 600), wl(BOB, 600, days_ago=90)]}})]
+    svc = service(FakeJira({"worklogDate >=": issues}), PEOPLE); svc._cache["jira_tz"] = (9e18, timezone.utc)
+    r = svc.team_hours(days=30)
+    assert [(p["name"], p["hours"], p["tickets"], p["rank"]) for p in r["people"]] == [
+        ("Alice Dev", 1.17, 2, 1), ("Bob Dev", 0.5, 1, 2)]                 # bots and old logs left out
+    assert r["total_hours"] == 1.67 and r["people_with_time"] == 2 and "seconds" not in r["people"][0]
+
+
+@pytest.mark.parametrize("q,expected", [
+    ("log time of last 30 days of shubhank before 5 november", {"end": "2026-11-04", "days": 30}),
+    ("15 days before 10 Nov", {"end": "2026-11-09", "days": 15}),
+    ("5 nov se pehle 15 din", {"end": "2026-11-04", "days": 15}),
+    ("10 nov tak 15 din", {"end": "2026-11-10", "days": 15}),
+    ("2 weeks before 5 Nov", {"end": "2026-11-04", "days": 14}),
+    ("30 days before 05/11", {"end": "2026-11-04", "days": 30}),
+    ("till 10.11.26 last 7 days", {"end": "2026-11-10", "days": 7}),
+    ("before 5th Nov, 2025 30 days", {"end": "2025-11-04", "days": 30}),
+    ("15 days before 20 Dec", {"end": "2025-12-19", "days": 15}),             # no year + in the future -> last year
+    ("15 din pehle 10 nov se, prem ne kitna log kiya", {"end": "2026-11-09", "days": 15}),
+    ("before 20 Nov last 7 days", {"end": "2026-11-19", "days": 7}),          # 3 days ahead: this year (cut at today)
+    ("what atin has done in last 30 days", {"days": 30}),
+    ("how much did he log", {}),
+])
+def test_dates_are_read_from_the_users_words(q, expected):
+    from datetime import date
+    from jira_pm.agent import words_range
+    assert words_range(q, date(2026, 11, 17)) == expected
+
+
+def test_words_beat_the_models_dates_and_a_reference_date_sticks():
+    from datetime import date
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, anchor_date, dates_for
+    ctx = lambda q, scope=None: SimpleNamespace(context=AppContext(service=None, me=None, question=q, last_scope=scope))
+    # the model sent a wrong start and year; the words say 30 days ending 4 Nov
+    got = dates_for(ctx("log time of last 30 days of shubhank before 5 november"), "2025-10-07", "2025-11-04", 0)
+    assert got["start_date"] == "" and got["days"] == 30 and got["end_date"].endswith("-11-04")
+    # "for now consider time before 5 November 2026", then "what did he log in last 30 days"
+    assert anchor_date("for now consider time before 5 novemenber 2026", date(2026, 11, 17)) == "2026-11-04"
+    assert anchor_date("log time before 5 november", date(2026, 11, 17)) is None             # one-off, not standing
+    got = dates_for(ctx("now what time did he log in last 30 days", {"anchor": "2026-11-04"}), "", "", 30)
+    assert got == {"start_date": "", "end_date": "2026-11-04", "days": 30}
+    # nothing in the words: the model's dates pass through
+    assert dates_for(ctx("how much did he log"), "10-06", "11-04", 0) == {"start_date": "10-06", "end_date": "11-04", "days": 0}
+
+
+def test_follow_up_hint_keeps_dates_when_the_person_changes_and_for_team_answers():
+    from jira_pm.agent import _follow_up_hint
+    hint = _follow_up_hint({"person": None, "from": "2026-10-06", "to": "2026-11-04", "anchor": "2026-11-04"})
+    assert "the whole team" in hint and "what about Amit" in hint and 'end_date="2026-11-04"' in hint
+    assert "reference date" in hint
+
+
+def test_total_hours_right_after_a_person_question_stays_on_that_person():
+    import asyncio, json as _json
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, _team_hours_or_person
+    calls = []
+    svc = SimpleNamespace(time_logged=lambda **k: calls.append(("person", k)) or {"ok": 1},
+                          team_hours=lambda **k: calls.append(("team", k)) or {"ok": 1})
+    scope = {"person": "Shubhank Thakur", "from": "2026-10-06", "to": "2026-11-04"}
+    def ask(q):
+        ctx = SimpleNamespace(context=AppContext(service=svc, me=None, question=q, last_scope=scope))
+        asyncio.run(_team_hours_or_person(ctx, "", "", "", 0, ""))
+        return calls[-1]
+    kind, args = ask("can you tell me total hours logs")
+    assert kind == "person" and args["who"] == "Shubhank Thakur" and args["start_date"] == "2026-10-06"
+    assert ask("in this time frame whos work log is highest")[0] == "team"
+    assert ask("count the total hours for each of them")[0] == "team"
+
+
+# ------------------------------------------------------------------ fresh "Me" data: forget + change watcher
+def test_forget_people_drops_only_that_persons_views():
+    svc = service(FakeJira({}), PEOPLE)
+    for k in ("profile:a", "my_sprints:a:0:6", "timelog:a:2026-11-01:2026-11-07:x", "profile:b", "sprint_overview"):
+        svc._cache[k] = (9e18, {"x": 1})
+    assert svc.forget_people(["a"]) == 3
+    assert set(svc._cache) >= {"profile:b", "sprint_overview"} and "profile:a" not in svc._cache
+    assert svc.forget_people([None, ""]) == 0
+
+
+def test_recent_changes_include_the_previous_assignee_of_a_reassigned_ticket():
+    # FB-658 moved to In Review and from Amit (a) to Shubham (b): BOTH "Me" pages must update
+    fake = FakeJira({"updated >= -3m": [
+        issue("FB-658", "In Review", BOB, fields={"reporter": CARA, "creator": CARA, "updated": ts(0.0005)},
+              changelog={"total": 2, "histories": [
+                  {"author": ALICE, "created": ts(0.0005), "items": [
+                      {"field": "status", "fromString": "In Progress", "toString": "In Review"},
+                      {"field": "assignee", "from": "a", "to": "b"}]},
+                  {"author": DEV, "created": ts(20), "items": [{"field": "status"}]}]}),   # old change: not counted
+    ]})
+    r = service(fake, PEOPLE).recent_changes(3)
+    assert r[0]["key"] == "FB-658" and r[0]["people"] == ["a", "b", "c"]          # not Dan (his change is old)
+
+
+def test_profile_says_when_it_was_read_from_jira():
+    import inspect
+    from jira_pm import metrics
+    assert '"as_of"' in inspect.getsource(metrics.PMService.profile)
+    assert metrics.PERSONAL_CACHE_SECONDS <= 60
+
+
+def test_service_cache_is_bounded_by_age_and_size(monkeypatch):
+    """A server that runs for weeks must not grow without limit: old entries go, and the newest MAX_ENTRIES stay."""
+    import time as t
+    from jira_pm.metrics import BoundedCache
+    monkeypatch.setattr(BoundedCache, "MAX_ENTRIES", 5)
+    c = BoundedCache()
+    now = t.time()
+    c["stale"] = (now - BoundedCache.MAX_AGE - 1, "old")
+    c["fresh"] = (now, "new")                                     # writing anything sweeps out the stale entry
+    assert "stale" not in c and c["fresh"][1] == "new"
+    for n in range(10):
+        c[f"k{n}"] = (now + n, n)
+    assert len(c) == 5 and set(c) == {f"k{n}" for n in range(5, 10)}   # the oldest went first
+    assert c.pop("k9")[1] == 9 and c.get("missing") is None       # still a normal dict for every existing caller

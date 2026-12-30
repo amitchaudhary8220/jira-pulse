@@ -6,6 +6,7 @@ Run: make test
 import os
 
 os.environ["WARM_DASHBOARD"] = "0"                      # no background Jira calls in tests
+os.environ["CHANGE_POLL_SECONDS"] = "0"
 os.environ.setdefault("INCEPTION_API_KEY", "test")
 os.environ.setdefault("JIRA_BASE_URL", "https://example.atlassian.net")
 os.environ.setdefault("JIRA_EMAIL", "a@b.c")
@@ -499,3 +500,171 @@ def test_made_up_and_comp_off_point_at_a_real_extra_day(api, monkeypatch):
     assert rows[short_day.isoformat()]["reason"]["other_day"] == saturday.isoformat()
     assert rows[saturday.isoformat()]["covers"] == {"days": [short_day.isoformat()], "hours": 2.0, "over_claimed": False}
     assert log["summary"]["made_up_hours"] == 2.0 and log["summary"]["made_up_days"] == 1
+
+
+# ------------------------------------------------------------------ two dashboards: team (admins) and personal (everyone)
+def test_team_dashboard_is_admin_only_and_everyone_has_their_own(api, monkeypatch):
+    svc = server.service
+    monkeypatch.setattr(svc, "dashboard", lambda **k: {"team": "data"})
+    monkeypatch.setattr(svc, "bug_overview", lambda d, p=None: {"days": d})
+    monkeypatch.setattr(svc, "bug_reporters", lambda d, p=None: {"days": d})
+    monkeypatch.setattr(svc, "sprint_list", lambda: [])
+    monkeypatch.setattr(svc, "drilldown", lambda kind, **p: {"total": 0})
+    monkeypatch.setattr(svc, "profile", lambda person, email=None: {"name": person.name, "email": email, "avatar": None,
+        "right_now": {"total": 1, "by_stage": {}, "issues": []}, "sprint": {}, "last_30_days": {}, "top_features": [], "recent": []})
+    monkeypatch.setattr(svc, "time_log", lambda person, days=14, start=None, end=None: {"from": str(start), "to": str(end),
+        "rows": [], "summary": {}, "required_hours_per_day": 5})
+    monkeypatch.setattr(svc, "person_issues", lambda *a, **k: {"total": 0, "by_stage": {}, "issues": []})
+    api.set_auth(mode="proxy", allowed_domains=["jarvis.consulting"], admin_emails=["boss@jarvis.consulting"])
+    user, boss = {"X-Forwarded-Email": "amit@jarvis.consulting"}, {"X-Forwarded-Email": "boss@jarvis.consulting"}
+    team_calls = [("get", "/api/dashboard"), ("get", "/api/bugs?days=30"), ("get", "/api/bug-reporters"),
+                  ("get", "/api/sprints"), ("get", "/api/sprint-report"), ("post", "/api/drilldown")]
+    for method, path in team_calls:
+        kw = {"json": {"kind": "bugs_state", "params": {}}} if method == "post" else {}
+        assert getattr(api, method)(path, headers=user, **kw).status_code == 403, path       # regular user: no
+        assert getattr(api, method)(path, headers=boss, **kw).status_code != 403, path       # admin: yes
+    assert api.get("/api/session", headers=user).json()["is_admin"] is False
+    assert api.get("/api/session", headers=boss).json()["is_admin"] is True
+    assert [p["account_id"] for p in api.get("/api/people", headers=user).json()["people"]] == ["acc-amit"]  # only you
+    mine = api.get("/api/me/dashboard?me_account_id=acc-ravi", headers=user).json()       # asking for Ravi is ignored
+    assert mine["linked"] and mine["name"] == "Amit" and mine["email"] == "amit@jarvis.consulting"
+
+
+def test_team_chat_tools_are_admin_only_but_your_own_work_is_fine():
+    import asyncio, json as _json
+    from types import SimpleNamespace
+    from jira_pm.agent import AppContext, _run
+    ctx = lambda admin: SimpleNamespace(context=AppContext(service=None, me=None, is_admin=admin))
+    blocked = _json.loads(asyncio.run(_run(ctx(False), "free_developers", lambda: {"busy": []})))
+    assert "only admins" in blocked["error"]
+    assert _json.loads(asyncio.run(_run(ctx(True), "free_developers", lambda: {"busy": []}))) == {"busy": []}
+    mine = asyncio.run(_run(ctx(False), "naming_violations", lambda **k: {"ok": 1}, who="me", days=30))
+    assert _json.loads(mine) == {"ok": 1}                                                  # your own titles: allowed
+    theirs = _json.loads(asyncio.run(_run(ctx(False), "naming_violations", lambda **k: {"ok": 1}, who=None, days=30)))
+    assert "only admins" in theirs["error"]                                                # everyone's: admin only
+
+
+def test_my_lists_are_always_your_own(api, monkeypatch):
+    seen = []
+    monkeypatch.setattr(server.service, "my_tickets", lambda person, kind, **p: seen.append((person.account_id, kind, p)) or {"total": 0})
+    api.set_auth(mode="proxy", allowed_domains=["jarvis.consulting"], admin_emails=[])
+    amit = {"X-Forwarded-Email": "amit@jarvis.consulting"}
+    r = api.post("/api/me/drilldown", headers=amit, json={"kind": "me_sprint", "params": {"sprint": "Sprint 4", "outcome": "released",
+                                                                                         "assignee": "someone-else"}, "me_account_id": "acc-ravi"})
+    assert r.status_code == 200 and seen[-1] == ("acc-amit", "me_sprint", {"sprint": "Sprint 4", "outcome": "released"})   # extras dropped
+
+
+def test_admin_emails_star_makes_every_signed_in_person_an_admin(api):
+    api.set_auth(mode="proxy", allowed_domains=["jarvis.consulting"], admin_emails=["*"])
+    r = api.get("/api/session", headers={"X-Forwarded-Email": "someone.else@jarvis.consulting"})
+    assert r.json()["is_admin"] is True
+    r = api.get("/api/session")                                                  # not signed in: still not an admin
+    assert not r.json().get("is_admin")
+
+
+def test_refresh_button_forgets_your_cache_but_at_most_every_10_seconds(monkeypatch):
+    calls = []
+    monkeypatch.setattr(server.service, "forget_people", lambda ids: calls.append(list(ids)) or 1)
+    server._last_refresh.clear()
+    server._refresh_person("acc-1")
+    server._refresh_person("acc-1")                 # spam: ignored
+    server._refresh_person("acc-2")                 # someone else: fine
+    assert calls == [["acc-1"], ["acc-2"]]
+
+
+# ------------------------------------------------------------------ the public demo (AUTH_MODE=demo)
+DEMO = {"mode": "demo", "demo_questions_per_browser": 2, "demo_questions_per_ip": 3, "demo_tokens_per_browser": 1000,
+        "demo_tokens_per_day": 5000, "demo_max_question_chars": 50}
+
+
+def test_demo_is_open_admin_and_reports_the_allowance(api):
+    api.set_auth(**DEMO)
+    s = api.get("/api/session").json()
+    assert s["is_admin"] is True and s["can_pick_person"] is True
+    assert s["demo"]["questions_left"] == 2 and s["demo"]["max_question_chars"] == 50
+    assert api.cookies.get("jp_demo")                                               # one id per browser, all tabs
+    assert api.get("/api/projects").status_code == 200                              # no login needed
+
+
+def test_demo_caps_questions_per_browser_shared_by_all_tabs(api):
+    api.set_auth(**DEMO)
+    ask = lambda q="hi": api.post("/api/chat", json={"message": q})
+    r = ask()
+    assert r.status_code == 200 and r.json()["demo"]["questions_left"] == 1
+    assert ask().status_code == 200
+    blocked = ask()                                                                  # the same browser (cookie), any tab
+    assert blocked.status_code == 429 and "demo questions" in blocked.json()["detail"]
+
+
+def test_demo_caps_a_network_even_without_cookies(api):
+    api.set_auth(**DEMO)
+    from fastapi.testclient import TestClient
+    for _ in range(3):                                                               # a fresh "browser" each time
+        assert TestClient(server.app).post("/api/chat", json={"message": "hi"}).status_code == 200
+    assert TestClient(server.app).post("/api/chat", json={"message": "hi"}).status_code == 429
+
+
+def test_demo_caps_tokens_and_question_length(api, monkeypatch):
+    api.set_auth(**DEMO)
+    server.tokens._used.clear()
+
+    async def costly(self, question):
+        return {"answer": "ok", "tools": [], "tokens": 1200}
+    monkeypatch.setattr(server.Chat, "ask", costly)
+    assert api.post("/api/chat", json={"message": "x" * 51}).status_code == 400      # too long for the demo
+    assert api.post("/api/chat", json={"message": "first"}).status_code == 200       # spends 1200 of 1000 tokens
+    r = api.post("/api/chat", json={"message": "second"})
+    assert r.status_code == 429                                                      # token budget used up
+    assert api.get("/api/session").json()["demo"]["tokens_left"] == 0
+
+
+def test_demo_chats_are_private_to_each_browser(api):
+    api.set_auth(**DEMO)
+    from fastapi.testclient import TestClient
+    sid = api.post("/api/chat", json={"message": "mine"}).json()["session_id"]
+    other = TestClient(server.app)
+    assert other.get(f"/api/chats/{sid}").status_code in (403, 404)
+    assert [c["id"] for c in api.get("/api/chats").json()] == [sid]
+
+
+def test_sign_in_templates_keep_attributes_well_quoted():
+    """oauth2-proxy (Go html/template) refuses to render a page with a stray double quote inside an attribute,
+    which takes the whole sign-in down. Inline data: URIs must use single quotes or %22."""
+    import re
+    from pathlib import Path
+    for name in ("sign_in.html", "error.html"):
+        page = (Path(__file__).resolve().parents[1] / "deploy" / "oauth2-templates" / name).read_text()
+        for uri in re.findall(r'(?:href|src)="(data:[^"]*)"', page):
+            assert "<svg" not in uri and "%3Csvg" in uri or not uri.startswith("data:image/svg"), name
+        assert not re.search(r'(?:href|src)="data:[^"]*"[^\s>/]', page), f"{name}: a data URI breaks out of its quotes"
+
+
+def test_demo_front_page_knows_where_team_sign_in_is(api, monkeypatch):
+    api.set_auth(**DEMO)
+    assert api.get("/api/session").json()["demo"]["sign_in_url"] is None          # not set: only the demo button
+    monkeypatch.setenv("DEMO_SIGN_IN_URL", "https://team.example/")
+    assert api.get("/api/session").json()["demo"]["sign_in_url"] == "https://team.example/"
+
+
+def test_background_work_pauses_when_idle_and_resumes_on_use(api, monkeypatch):
+    """Warm-up and the change watcher only run in working hours or after recent use (saves the small free VM)."""
+    from datetime import datetime, timezone
+    import time as t
+    sunday_night = datetime(2026, 12, 6, 23, 0, tzinfo=timezone.utc)
+    monday_noon = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(server.service, "jira_tz", lambda: timezone.utc)
+
+    class Clock(datetime):
+        current = sunday_night
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+    monkeypatch.setattr(server, "datetime", Clock)
+    server._last_use[0] = 0
+    assert server._in_use() is False                              # idle weekend night: no Jira calls
+    api.get("/api/projects")                                      # someone opens the app...
+    assert server._in_use() is True                               # ...and the warm-up resumes
+    server._last_use[0] = t.time() - server.IDLE_AFTER_S - 1
+    Clock.current = monday_noon
+    assert server._in_use() is True                               # working hours: always warm
+    assert api.get("/api/health").status_code == 200

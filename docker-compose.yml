@@ -10,11 +10,41 @@ services:
     env_file: .env                      # secrets stay out of the image
     environment:
       APP_ENV: production
+      MALLOC_ARENA_MAX: "2"             # fewer malloc arenas: stops memory fragmenting across the server's threads
+    # the free VM has 1 GB: a runaway app is restarted at this cap instead of pushing the whole VM into swap
+    mem_limit: 420m
+    memswap_limit: 520m
     ports:
       - "127.0.0.1:8010:8010"           # only the local proxy / gateway should reach it
     volumes:
       - ./team.yaml:/app/team.yaml:ro    # roles + emails (who is a developer, who "me" is)
       - chat-data:/app/data              # chat history (SQLite) - survives restarts and rebuilds
+    restart: unless-stopped
+
+  # The public demo: the same image, a made-up company (JIRA_MODE=demo), no login, capped chat (AUTH_MODE=demo).
+  # It gets NO env_file, so it never sees the Jira token or any company setting: only the LLM key.
+  demo:
+    image: jira-pulse:latest
+    profiles: ["google"]
+    environment:
+      APP_ENV: production
+      JIRA_MODE: demo
+      AUTH_MODE: demo
+      MALLOC_ARENA_MAX: "2"
+      INCEPTION_API_KEY: ${INCEPTION_API_KEY:-}
+      INCEPTION_MODEL: ${INCEPTION_MODEL:-mercury-2.5}
+      VISITOR_IP_HEADER: X-Visitor-IP              # the visitor's address, set by the demo's Cloudflare Worker
+      DEMO_SIGN_IN_URL: ${DEMO_SIGN_IN_URL:-https://jira-pulse.jarvis-consulting.workers.dev}   # "Sign in with Google" on the demo's front page
+      # free tier: the demo shares the LLM key with the team app, so its whole-day budget stays small
+      # enough for one visitor to try it comfortably (~5 questions, a typical one uses ~14k tokens), not more
+      DEMO_QUESTIONS_PER_BROWSER: ${DEMO_QUESTIONS_PER_BROWSER:-5}
+      DEMO_QUESTIONS_PER_IP: ${DEMO_QUESTIONS_PER_IP:-10}
+      DEMO_TOKENS_PER_BROWSER: ${DEMO_TOKENS_PER_BROWSER:-75000}
+      DEMO_TOKENS_PER_DAY: ${DEMO_TOKENS_PER_DAY:-300000}
+    volumes:
+      - demo-data:/app/data                         # the demo's own chats; never the company's
+    mem_limit: 220m
+    memswap_limit: 300m
     restart: unless-stopped
 
   # Cloudflare Tunnel: an outbound-only connection to Cloudflare, so the server needs NO open ports.
@@ -72,13 +102,16 @@ services:
       - "443:443"
     environment:
       PUBLIC_HOST: ${PUBLIC_HOST:-localhost}
+      DEMO_HOST: ${DEMO_HOST:-demo.${PUBLIC_HOST:-localhost}}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data                # the certificate - keep it, Let's Encrypt limits re-issuing
     depends_on:
       - oauth2-proxy
+      - demo
     restart: unless-stopped
 
 volumes:
   chat-data:                            # a named volume, so the app user (uid 10001) can write to it
+  demo-data:
   caddy-data:

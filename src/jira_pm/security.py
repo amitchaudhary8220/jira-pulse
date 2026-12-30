@@ -13,6 +13,9 @@ Login modes (AUTH_MODE in .env):
             the app checks the token Cloudflare signs for every request (Cf-Access-Jwt-Assertion): signature
             against your team's public keys, audience (CF_ACCESS_AUD), issuer and expiry. Who may sign in is set
             in the Access policy (and optionally narrowed again by ALLOWED_EMAIL_DOMAINS).
+  demo      The public demo: no login, everyone is an admin and can pick any person - but ONLY together with
+            JIRA_MODE=demo (a made-up company, no real data). The server refuses to start otherwise. Chat is
+            capped per browser (cookie), per network and per day, in questions AND tokens.
 
 In production (APP_ENV=production) the server refuses to start without a login mode and a strong secret.
 """
@@ -48,6 +51,7 @@ class AuthConfig:
     secret: bytes = b""
     header: str = "X-Forwarded-Email"
     allowed_domains: list[str] = field(default_factory=list)   # e.g. ["example.com"]; empty = any
+    admin_emails: list[str] = field(default_factory=list)      # who sees the TEAM (admin) dashboard; ADMIN_EMAILS
     chat_per_minute: int = 15
     chat_per_day: int = 300
     chat_global_per_day: int = 0             # whole team, all users together (0 = no cap). Keeps LLM use inside a free tier.
@@ -56,6 +60,12 @@ class AuthConfig:
     cf_team_domain: str = ""                 # cloudflare mode: e.g. "yourteam.cloudflareaccess.com"
     cf_aud: str = ""                         # cloudflare mode: the Access application's "Application Audience (AUD) tag"
     logout_url: str = ""                     # where "Sign out" goes when a gateway owns the login
+    # demo mode (AUTH_MODE=demo): hard chat limits, so a public demo can't run up the LLM bill
+    demo_questions_per_browser: int = 5      # per day, all tabs of one browser together (cookie): enough to try it
+    demo_questions_per_ip: int = 10          # per day per network: catches cleared cookies / private windows
+    demo_tokens_per_browser: int = 75_000    # per day: ~5 typical questions (measured ~14k tokens each)
+    demo_tokens_per_day: int = 300_000       # per day, all visitors together (~4 full visits; free tier)
+    demo_max_question_chars: int = 300
 
     @classmethod
     def from_env(cls) -> "AuthConfig":
@@ -68,6 +78,10 @@ class AuthConfig:
             chat_per_day=int(os.getenv("CHAT_PER_DAY", "300" if prod else "5000")),
             chat_global_per_day=int(os.getenv("CHAT_GLOBAL_PER_DAY", "1000" if prod else "0")),
             api_per_minute=int(os.getenv("API_PER_MINUTE", "240" if prod else "6000")),
+            demo_questions_per_browser=int(os.getenv("DEMO_QUESTIONS_PER_BROWSER", "5")),
+            demo_questions_per_ip=int(os.getenv("DEMO_QUESTIONS_PER_IP", "10")),
+            demo_tokens_per_browser=int(os.getenv("DEMO_TOKENS_PER_BROWSER", "75000")),
+            demo_tokens_per_day=int(os.getenv("DEMO_TOKENS_PER_DAY", "300000")),
             **cls._login_from_env(),
         )
 
@@ -79,6 +93,7 @@ class AuthConfig:
             secret=os.getenv("SECRET_KEY", "").encode(),
             header=os.getenv("AUTH_HEADER", "X-Forwarded-Email"),
             allowed_domains=_list(os.getenv("ALLOWED_EMAIL_DOMAINS", "")),
+            admin_emails=_list(os.getenv("ADMIN_EMAILS", "")),
             session_hours=int(os.getenv("SESSION_HOURS", "12")),
             cf_team_domain=os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip().removeprefix("https://").rstrip("/"),
             cf_aud=os.getenv("CF_ACCESS_AUD", "").strip(),
@@ -93,8 +108,10 @@ class AuthConfig:
     def problems(self) -> list[str]:
         """What makes this config unsafe for production (empty list = fine)."""
         out = []
-        if self.mode not in ("none", "password", "proxy", "cloudflare"):
-            out.append(f"AUTH_MODE must be none, password, proxy or cloudflare (got {self.mode!r})")
+        if self.mode not in ("none", "password", "proxy", "cloudflare", "demo"):
+            out.append(f"AUTH_MODE must be none, password, proxy, cloudflare or demo (got {self.mode!r})")
+        if self.mode == "demo" and os.getenv("JIRA_MODE", "").lower() != "demo":
+            out.append("AUTH_MODE=demo (no login) only works with JIRA_MODE=demo (made-up data), never with a real Jira")
         if self.mode == "cloudflare" and not (self.cf_team_domain and self.cf_aud):
             out.append("cloudflare mode needs CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD (Zero Trust > Access > your app)")
         if self.mode == "none" and os.getenv("ALLOW_NO_AUTH") != "1":
@@ -106,6 +123,15 @@ class AuthConfig:
         if self.mode == "proxy" and not self.allowed_domains:
             out.append("set ALLOWED_EMAIL_DOMAINS (e.g. your-company.com) so only your company's accounts get in")
         return out
+
+    def is_admin(self, email: str | None) -> bool:
+        """Team (admin) dashboard access. Without login (local development) everyone is admin.
+        ADMIN_EMAILS=* makes every signed-in person an admin (sign-in itself is still limited to the company domain)."""
+        if self.mode in ("none", "demo"):
+            return True
+        if not email:
+            return False
+        return "*" in self.admin_emails or email.strip().lower() in self.admin_emails
 
     def domain_ok(self, email: str) -> bool:
         return not self.allowed_domains or email.rsplit("@", 1)[-1].lower() in self.allowed_domains
@@ -197,9 +223,40 @@ class RateLimiter:
             q.append(now)
             return 0
 
+    def count(self, key: str, window_s: int) -> int:
+        """How many calls `key` made in the last `window_s` seconds (without recording one)."""
+        now = time.time()
+        with self._lock:
+            return sum(1 for t in self._hits.get(key, ()) if t > now - window_s)
+
     def reset(self):
         with self._lock:
             self._hits.clear()
+
+
+class TokenBudget:
+    """LLM tokens used per key per day (demo mode). In memory; a new day starts fresh."""
+
+    def __init__(self):
+        self._used: dict[str, int] = defaultdict(int)
+        self._day = time.strftime("%Y-%m-%d")
+        self._lock = threading.Lock()
+
+    def _roll(self):
+        today = time.strftime("%Y-%m-%d")
+        if today != self._day:
+            self._used.clear()
+            self._day = today
+
+    def used(self, key: str) -> int:
+        with self._lock:
+            self._roll()
+            return self._used[key]
+
+    def add(self, key: str, tokens: int) -> None:
+        with self._lock:
+            self._roll()
+            self._used[key] += max(0, int(tokens))
 
 
 # ------------------------------------------------------------------ headers

@@ -15,3 +15,11 @@
 
 	reverse_proxy oauth2-proxy:4180
 }
+
+# The public demo (made-up company, no login): its own hostname, straight to the demo app.
+{$DEMO_HOST} {
+	encode zstd gzip
+	request_header -X-Forwarded-Email
+	request_header -X-Forwarded-User
+	reverse_proxy demo:8010
+}

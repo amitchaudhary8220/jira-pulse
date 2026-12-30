@@ -17,7 +17,7 @@ UV := env -u VIRTUAL_ENV uv
 PY := $(UV) run python
 
 
-.PHONY: deploy share unshare keep-up keep-down
+.PHONY: deploy share unshare keep-up keep-down showcase
 .PHONY: help setup check roster step1 chat demo server dev build test test-ui test-all up down status test-live test-agent test-e2e prod docker
 .DEFAULT_GOAL := help
 
@@ -59,6 +59,9 @@ chat: ## Step 2: chat with the agent in the terminal  (Q="one question", AS="nam
 
 demo: ## Step 2: run the fixed list of PM questions through the agent (end-to-end check)
 	$(PY) steps/step2_chat.py --demo
+
+showcase: build ## Public demo on http://localhost:8020: made-up company "Acme Labs", no login, capped chat (no real Jira used)
+	JIRA_MODE=demo AUTH_MODE=demo $(UV) run uvicorn jira_pm.server:app --port 8020
 
 server: ## Step 3: FastAPI on http://localhost:$(PORT) (serves the built React app too)
 	$(UV) run uvicorn jira_pm.server:app --port $(PORT)
